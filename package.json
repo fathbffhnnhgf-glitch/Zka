@@ -1,0 +1,17 @@
+{
+  "name": "ai-telegram-bot",
+  "version": "1.0.0",
+  "description": "بوت تليجرام ذكاء اصطناعي متكامل: محادثة، تصميم وتعديل صور، أكواد بجميع اللغات، لوحة تحكم مطور",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "validate": "node validate.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "grammy": "^1.30.0"
+  }
+}
