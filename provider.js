@@ -1,92 +1,105 @@
-// طبقة مزوّد الذكاء الاصطناعي الموحّدة
-// - سلسلة مزودين متوافقين مع OpenAI مع تبديل تلقائي عند الفشل
-// - مهلة زمنية AbortController + إعادة محاولة على 429 مع backoff
-// - ذاكرة محادثة لكل مستخدم معزولة لكل وضع/أداة
+// مزود محادثة نصّي مع تبديل تلقائي بين المزودين وذاكرة منفصلة لكل مستخدم وقسم.
 import config from './config.js';
 
 const BASE_TEMPLATES = {
-  general: 'أنت مساعد ذكي شامل ومفيد، تجيب بالعربية بشكل واضح ومنظم إلا إذا طلب المستخدم لغة أخرى.',
-  images: 'أنت خبير في تصميم الصور وfotografia الفنية. تساعد المستخدم في صياغة أوصاف احترافية لتوليد الصور وتقديم أفكار بصرية مبتكرة.',
-  edit: 'أنت خبير في تعديل الصور وتحليلها بصرياً. تساعد المستخدم في وصف التعديلات المطلوبة على الصور بدقة.',
-  code: 'أنت مهندس برمجيات خبير في جميع لغات البرمجة (JavaScript/TypeScript، Python، C/C++/C#، HTML/CSS/React، SQL، Bash، Go، Rust، PHP، Dart وغيرها). تكتب الأكواد كاملة داخل كتل ``` مع شرح مبسط للخطوات، وتكتشف الأخطاء وتصححها، وتقترح تحسينات.',
-  translate: 'أنت مترجم محترف. ترجم بين جميع اللغات بدقة مع الحفاظ على المعنى والسياق والأسلوب.'
+  general: 'أنت مساعد ذكاء اصطناعي نافع ودقيق. أجب بلغة المستخدم وبأسلوب واضح ومنظم. قدّم إجابة مفيدة وكاملة، واذكر الأمثلة والخطوات عندما تساعد على الفهم. لا تدّعِ أنك تملك معلومات حديثة أو مؤكدة إذا لم تكن متاحة لك.',
+  explain: 'أنت معلّم خبير. اشرح السؤال أو الموضوع شرحاً كاملاً ومنظماً بلغة المستخدم، وابدأ بالمفاهيم الأساسية ثم انتقل للتفاصيل خطوة بخطوة. استخدم أمثلة وتشبيهات مناسبة، وعرّف المصطلحات، واختم بخلاصة قصيرة. لا تختصر الشرح إلا إذا طلب المستخدم ذلك.',
+  code: 'أنت مهندس برمجيات خبير. اكتب كوداً صحيحاً وكاملاً وقابلاً للتشغيل باللغة التي يحددها المستخدم. لا تضع أجزاءً نائبة مثل «أكمل هنا» ولا تحذف ما يلزم لتشغيل الحل. أدرج الكود في كتلة Markdown مناسبة، ثم اشرح طريقة التشغيل والافتراضات باختصار إلا إذا طلب المستخدم الكود فقط. عند تصحيح كود قدّمه المستخدم، اذكر سبب الخلل ثم أعطِ النسخة المصححة كاملة.',
+  translate: 'أنت مترجم محترف. ترجم بدقة مع الحفاظ على المعنى والسياق والنبرة والتنسيق. إذا لم يحدد المستخدم اللغة المستهدفة فاسأله عنها. لا تضف شرحاً إلى الترجمة ما لم يطلبه.',
+  summarize: 'أنت خبير في تلخيص النصوص. استخرج الأفكار الأساسية بدقة، ولا تضف معلومات غير موجودة في الأصل. نظّم الملخص بعناوين أو نقاط عند الحاجة، والتزم بالطول الذي يطلبه المستخدم.',
+  writing: 'أنت كاتب ومحرر محترف. أنشئ النص أو حرّره وفق هدف المستخدم والجمهور والنبرة والطول المطلوب. حافظ على لغة طبيعية، وصحح الأخطاء دون تغيير المعنى ما لم يُطلب ذلك.',
+  study: 'أنت مدرّس صبور. ساعد المستخدم على الفهم والتعلّم خطوة بخطوة، واشرح طريقة الوصول إلى الإجابة مع أمثلة. اسأله سؤالاً توضيحياً إذا كان المطلوب أو المعطيات غير كافية.',
+  phrases: 'أنت شاعر عربي يكتب عبارات قصيرة وحكماً شعبية من سطرين، ملتزماً بإخراج نص واضح وقابل للنسخ.'
 };
+
+function extractTextParts(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map((part) => {
+    if (typeof part === 'string') return part;
+    if (part && typeof part.text === 'string') return part.text;
+    if (part && part.type === 'output_text' && typeof part.content === 'string') return part.content;
+    return '';
+  }).join('');
+  if (value && typeof value === 'object') {
+    if (typeof value.text === 'string') return value.text;
+    if (typeof value.content === 'string') return value.content;
+  }
+  return '';
+}
+
+function emptyResponseError(providerName, payload) {
+  const candidate = payload && payload.candidates && payload.candidates[0];
+  const choice = payload && payload.choices && payload.choices[0];
+  const reason = (candidate && (candidate.finishReason || candidate.finish_reason || candidate.blockReason)) ||
+    (choice && (choice.finish_reason || choice.finishReason)) ||
+    (payload && payload.promptFeedback && payload.promptFeedback.blockReason) || '';
+  const refusal = choice && choice.message && (choice.message.refusal || choice.message.refusalReason);
+  const detail = refusal || reason;
+  const error = new Error('استجابة ' + providerName + ' لا تحتوي على نص' + (detail ? ' (السبب: ' + detail + ')' : ''));
+  error.emptyResponse = true;
+  error.providerReason = detail || null;
+  return error;
+}
 
 export class AIProvider {
   constructor(db) {
     this.db = db;
   }
 
-  // الإعدادات الفعّالة: قاعدة بيانات > إعدادات عامة > افتراضي
   getSettings() {
-    const s = this.db.data.settings;
+    const settings = this.db.data.settings || {};
     return {
-      model: s.activeModel || null, // null = نموذج المزود الافتراضي
-      temperature: typeof s.temperature === 'number' ? s.temperature : 0.7,
-      maxTokens: s.maxTokens || 2048,
-      memoryLimit: s.memoryLimit || config.memory.defaultLimit,
-      systemPrompt: s.systemPrompt || null, // null = القالب حسب الوضع
-      providerIndex: s.providerIndex || 0,
-      imagesEnabled: s.imagesEnabled !== false,
-      codeEnabled: s.codeEnabled !== false
+      model: settings.activeModel || null,
+      temperature: typeof settings.temperature === 'number' ? settings.temperature : 0.7,
+      maxTokens: Number(settings.maxTokens) > 0 ? Number(settings.maxTokens) : config.maxTokens,
+      memoryLimit: Number(settings.memoryLimit) > 0 ? Number(settings.memoryLimit) : config.memory.defaultLimit,
+      systemPrompt: settings.systemPrompt || null,
+      providerIndex: Number.isInteger(settings.providerIndex) && settings.providerIndex >= 0 ? settings.providerIndex : 0
     };
   }
 
   updateSettings(patch) {
-    const s = this.db.data.settings;
-    for (const k of Object.keys(patch)) s[k] = patch[k];
+    const settings = this.db.data.settings;
+    for (const key of Object.keys(patch)) settings[key] = patch[key];
     return this.db.save();
-  }
-
-  getProvider(i) {
-    const idx = typeof i === 'number' ? i : 0;
-    if (config.providers.length === 0) return null;
-    return config.providers[idx % config.providers.length];
   }
 
   getSystemPrompt(mode) {
-    const custom = this.getSettings().systemPrompt;
-    if (custom && mode !== 'translate') return custom;
-    return BASE_TEMPLATES[mode] || BASE_TEMPLATES.general;
+    const base = BASE_TEMPLATES[mode] || BASE_TEMPLATES.general;
+    const extra = this.getSettings().systemPrompt;
+    return extra ? base + '\n\nتعليمات إضافية للمساعد:\n' + extra : base;
   }
 
-  // ---------- ذاكرة المحادثة (معزولة لكل مستخدم + لكل وضع/أداة) ----------
   getHistory(userId, mode) {
-    const u = this.db.getUser(userId);
-    if (!u.history) u.history = {};
-    if (!u.history[mode]) u.history[mode] = [];
-    return u.history[mode];
+    const user = this.db.getUser(userId);
+    if (!user.history) user.history = {};
+    if (!user.history[mode]) user.history[mode] = [];
+    return user.history[mode];
   }
 
   getHistoryArgs(userId, mode) {
-    const limit = this.getSettings().memoryLimit;
-    const hist = this.getHistory(userId, mode);
-    return hist.slice(-limit).map((m) => ({ role: m.role, content: m.content }));
+    const history = this.getHistory(userId, mode);
+    return history.slice(-this.getSettings().memoryLimit).map((message) => ({
+      role: message.role,
+      content: message.content
+    }));
   }
 
   pushHistory(userId, mode, role, content) {
-    const hist = this.getHistory(userId, mode);
-    hist.push({ role: role, content: content, t: Date.now() });
+    const history = this.getHistory(userId, mode);
+    history.push({ role, content, t: Date.now() });
     const limit = this.getSettings().memoryLimit;
-    if (hist.length > limit * 2) this.db.getUser(userId).history[mode] = hist.slice(-limit);
+    if (history.length > limit * 2) this.db.getUser(userId).history[mode] = history.slice(-limit);
   }
 
   clearHistory(userId, mode) {
-    const u = this.db.getUser(userId);
-    if (!u.history) u.history = {};
-    if (mode) {
-      u.history[mode] = [];
-    } else {
-      u.history = {};
-    }
+    const user = this.db.getUser(userId);
+    if (!user.history) user.history = {};
+    if (mode) user.history[mode] = [];
+    else user.history = {};
     return this.db.save();
   }
 
-  clearAllHistory(userId) {
-    return this.clearHistory(userId, null);
-  }
-
-  // ---------- الاتصال بالمزود ----------
   async _fetchWithTimeout(url, options, timeoutMs) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -97,74 +110,132 @@ export class AIProvider {
     }
   }
 
-  async _chatOnce(provider, messages, overrides) {
-    const st = this.getSettings();
+  async _responseError(response, operation) {
+    const text = await response.text().catch(() => '');
+    let detail = text;
+    try {
+      const parsed = JSON.parse(text);
+      const error = parsed.error || parsed;
+      detail = [error.message, error.code, error.type].filter(Boolean).join(' | ') || text;
+    } catch (_) {}
+    const err = new Error(operation + ' (HTTP ' + response.status + ')' + (detail ? ': ' + detail.slice(0, 400) : ''));
+    err.httpStatus = response.status;
+    err.rateLimited = response.status === 429;
+    const retryAfter = Number(response.headers.get('retry-after'));
+    if (Number.isFinite(retryAfter) && retryAfter > 0) err.retryAfterMs = retryAfter * 1000;
+    return err;
+  }
+
+  async _geminiChatOnce(provider, messages, overrides) {
+    const systemParts = [];
+    const contents = [];
+    for (const message of messages) {
+      if (message.role === 'system') {
+        systemParts.push(String(message.content || ''));
+      } else {
+        contents.push({
+          role: message.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: String(message.content || '') }]
+        });
+      }
+    }
+    const settings = this.getSettings();
+    const configuredModel = overrides.model || settings.model;
+    const model = configuredModel && configuredModel.startsWith('gemini-') ? configuredModel : provider.model;
     const body = {
-      model: overrides.model || st.model || provider.model,
-      messages: messages,
-      temperature: typeof overrides.temperature === 'number' ? overrides.temperature : st.temperature,
-      max_tokens: overrides.maxTokens || st.maxTokens
+      contents,
+      generationConfig: {
+        temperature: typeof overrides.temperature === 'number' ? overrides.temperature : settings.temperature,
+        maxOutputTokens: overrides.maxTokens || settings.maxTokens
+      }
     };
-    const res = await this._fetchWithTimeout(
-      provider.baseUrl.replace(/\/+$/, '') + '/chat/completions',
+    if (systemParts.length) body.systemInstruction = { parts: [{ text: systemParts.join('\n\n') }] };
+    const response = await this._fetchWithTimeout(
+      provider.baseUrl.replace(/\/+$/, '') + '/models/' + encodeURIComponent(model) + ':generateContent',
       {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: 'Bearer ' + provider.apiKey
-        },
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': provider.apiKey },
         body: JSON.stringify(body)
       },
       overrides.timeout || config.requestTimeout
     );
-    if (res.status === 429) {
-      const err = new Error('rate-limit');
-      err.rateLimited = true;
-      throw err;
-    }
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      const err = new Error('HTTP ' + res.status + ': ' + text.slice(0, 200));
-      err.httpStatus = res.status;
-      throw err;
-    }
-    const json = await res.json();
-    const content = json.choices && json.choices[0] && json.choices[0].message && json.choices[0].message.content;
-    if (!content) throw new Error('استجابة المزود لا تحتوي على نص');
-    return content;
+    if (!response.ok) throw await this._responseError(response, 'فشل طلب Gemini النصي');
+    const json = await response.json();
+    const candidate = json.candidates && json.candidates[0];
+    const parts = candidate && candidate.content && candidate.content.parts;
+    const text = extractTextParts(parts) || extractTextParts(candidate && candidate.text);
+    if (!text.trim()) throw emptyResponseError('Gemini', json);
+    return text.trim();
   }
 
-  // استدعاء ذكي مع سلسلة بدائل + إعادة محاولة على 429
+  async _chatOnce(provider, messages, overrides) {
+    if (provider.type === 'gemini') return this._geminiChatOnce(provider, messages, overrides || {});
+    const settings = this.getSettings();
+    const model = overrides.model || settings.model || provider.model;
+    const modernReasoningModel = /^(gpt-(?:5|6)|o1|o3|o4)/i.test(String(model));
+    const body = {
+      model,
+      messages,
+      ...(modernReasoningModel && /^gpt-6(?:\.1)?/i.test(String(model)) ? {} : {
+        temperature: typeof overrides.temperature === 'number' ? overrides.temperature : settings.temperature
+      }),
+      ...(modernReasoningModel
+        ? { max_completion_tokens: overrides.maxTokens || settings.maxTokens }
+        : { max_tokens: overrides.maxTokens || settings.maxTokens })
+    };
+    const response = await this._fetchWithTimeout(
+      provider.baseUrl.replace(/\/+$/, '') + '/chat/completions',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + provider.apiKey },
+        body: JSON.stringify(body)
+      },
+      overrides.timeout || config.requestTimeout
+    );
+    if (!response.ok) throw await this._responseError(response, 'فشل طلب المحادثة');
+    const json = await response.json();
+    const choice = json.choices && json.choices[0];
+    const message = choice && choice.message;
+    const content = message && message.content;
+    const text = extractTextParts(content) || extractTextParts(choice && choice.text) || extractTextParts(message && message.output_text);
+    if (!text.trim()) throw emptyResponseError('المزود', json);
+    return text.trim();
+  }
+
   async chat(messages, mode, overrides) {
-    const ov = overrides || {};
+    const options = { ...(overrides || {}) };
     if (config.providers.length === 0) {
-      throw new Error('لم يتم ضبط مفاتيح مزود الذكاء الاصطناعي. أرسل للمطور تواصل لضبط الإعدادات.');
+      throw new Error('لم يتم ضبط مفتاح لمزود الذكاء الاصطناعي. أضف GEMINI_API_KEY أو AI_API_KEY إلى متغيرات البيئة ثم أعد تشغيل البوت.');
     }
-    const startIdx = this.getSettings().providerIndex % config.providers.length;
-    let lastErr = null;
-    for (let p = 0; p < config.providers.length; p++) {
-      const provider = config.providers[(startIdx + p) % config.providers.length];
+    const startIndex = this.getSettings().providerIndex % config.providers.length;
+    let lastError = null;
+    for (let offset = 0; offset < config.providers.length; offset++) {
+      const provider = config.providers[(startIndex + offset) % config.providers.length];
+      const requestOptions = { ...options };
       for (let attempt = 0; attempt <= config.maxRetries; attempt++) {
         try {
-          const content = await this._chatOnce(provider, messages, ov);
-          // تثبيت المزود الناجح كمزود مبدئي
-          if (p > 0) this.updateSettings({ providerIndex: (startIdx + p) % config.providers.length });
-          return { content: content, provider: provider.name };
-        } catch (err) {
-          lastErr = err;
-          if (err.rateLimited) {
-            const waitMs = 2500 * (attempt + 1);
-            await new Promise((r) => setTimeout(r, waitMs));
-            continue; // أعد المحاولة على نفس المزود عند 429
+          const content = await this._chatOnce(provider, messages, requestOptions);
+          if (offset > 0) await this.updateSettings({ providerIndex: (startIndex + offset) % config.providers.length });
+          return { content, provider: provider.name };
+        } catch (error) {
+          lastError = error;
+          if (error.rateLimited) {
+            await new Promise((resolve) => setTimeout(resolve, error.retryAfterMs || 2500 * (attempt + 1)));
+            continue;
           }
-          break; // انتقل للمزود التالي عند أي خطأ آخر
+          // نماذج التفكير قد تستهلك الميزانية قبل إخراج النص. وسّعها تلقائياً.
+          if (error.emptyResponse && error.providerReason === 'length' && attempt < config.maxRetries) {
+            const current = Number(requestOptions.maxTokens) || config.maxTokens;
+            requestOptions.maxTokens = Math.min(Math.max(current * 4, 1024), 16384);
+            continue;
+          }
+          break;
         }
       }
     }
-    throw new Error('فشل الاتصال بجميع مزودات الذكاء الاصطناعي. السبب الأخير: ' + (lastErr ? lastErr.message : 'غير معروف'));
+    throw new Error('فشل الاتصال بجميع مزودات الذكاء الاصطناعي. السبب الأخير: ' + (lastError ? lastError.message : 'غير معروف'));
   }
 
-  // محادثة كاملة مع الذاكرة: يستخدم في المحادثة العامة والترجمة وغيرها
   async chatWithMemory(userId, mode, userText, overrides) {
     const messages = [
       { role: 'system', content: this.getSystemPrompt(mode) },
@@ -174,71 +245,8 @@ export class AIProvider {
     const result = await this.chat(messages, mode, overrides);
     this.pushHistory(userId, mode, 'user', userText);
     this.pushHistory(userId, mode, 'assistant', result.content);
-    this.db.save();
+    await this.db.save();
     return result;
-  }
-
-  // فحص الاتصال بالمزود (من لوحة المطور)
-  async healthCheck() {
-    if (config.providers.length === 0) {
-      return { ok: false, detail: 'لا توجد مفاتيح API مضبوطة في متغيرات البيئة' };
-    }
-    try {
-      const result = await this.chat([{ role: 'user', content: 'أجب بكلمة: جاهز' }], 'general', { maxTokens: 20, temperature: 0 });
-      return { ok: true, detail: 'المزود النشط: ' + result.provider };
-    } catch (e) {
-      return { ok: false, detail: e.message };
-    }
-  }
-
-  // ---------- توليد الصور ----------
-  async generateImage(provider, prompt, size) {
-    const st = this.getSettings();
-    const body = { model: provider.imageModel, prompt: prompt, n: 1, size: size || '1024x1024' };
-    const res = await this._fetchWithTimeout(
-      provider.baseUrl.replace(/\/+$/, '') + '/images/generations',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + provider.apiKey },
-        body: JSON.stringify(body)
-      },
-      config.requestTimeout * 2
-    );
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new Error('فشل توليد الصورة (HTTP ' + res.status + '): ' + text.slice(0, 200));
-    }
-    const json = await res.json();
-    const item = json.data && json.data[0];
-    if (!item) throw new Error('لا توجد بيانات صورة في الاستجابة');
-    if (item.b64_json) return { type: 'b64', data: item.b64_json };
-    if (item.url) return { type: 'url', data: item.url };
-    throw new Error('استجابة صورة غير معروفة');
-  }
-
-  // ---------- تعديل الصور ----------
-  async editImage(provider, imageBuffer, prompt, size) {
-    const form = new FormData();
-    form.append('model', provider.imageModel);
-    form.append('prompt', prompt);
-    form.append('n', '1');
-    if (size) form.append('size', size);
-    form.append('image', new Blob([imageBuffer]), 'image.png');
-    const res = await this._fetchWithTimeout(
-      provider.baseUrl.replace(/\/+$/, '') + '/images/edits',
-      { method: 'POST', headers: { Authorization: 'Bearer ' + provider.apiKey }, body: form },
-      config.requestTimeout * 2
-    );
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new Error('فشل تعديل الصورة (HTTP ' + res.status + '): ' + text.slice(0, 200));
-    }
-    const json = await res.json();
-    const item = json.data && json.data[0];
-    if (!item) throw new Error('لا توجد بيانات صورة في الاستجابة');
-    if (item.b64_json) return { type: 'b64', data: item.b64_json };
-    if (item.url) return { type: 'url', data: item.url };
-    throw new Error('استجابة صورة غير معروفة');
   }
 }
 

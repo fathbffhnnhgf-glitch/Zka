@@ -29,8 +29,8 @@ function navRows(prefix, page, totalPages) {
 // ---------- القوائم الفرعية لكل قسم ----------
 export function adminPanel(db, page) {
   const rows = chunk(ADMIN_SECTIONS.map(function (s) {
-    return [{ text: s[1], callback_data: 'a:' + s[0] }];
-  }), 2).map(function (r) { return r[0]; });
+    return { text: s[1], callback_data: 'a:' + s[0] };
+  }), 2);
   const st = db.data.settings;
   const status = (st.maintenance ? '🟠 وضع الصيانة مفعّل' : '🟢 البوت يعمل') +
     ' | المستخدمون: ' + Object.keys(db.data.users).length;
@@ -56,7 +56,7 @@ export function adminBroadcastMenu(db) {
   const st = db.data.settings;
   const users = Object.keys(db.data.users).length;
   return {
-    text: '📣 <b>إذاعة لكل المستخدمين</b>\n\nعدد المستخدمين المسجلين: <b>' + users + '</b>\n\nاضغط «بدء إذاعة» ثم أرسل الرسالة (نص أو صورة أو ملف) وسيتم إرسالها للجميع مع تقرير بالنتائج.',
+    text: '📣 <b>إذاعة لكل المستخدمين</b>\n\nعدد المستخدمين المسجلين: <b>' + users + '</b>\n\nاضغط «بدء إذاعة» ثم أرسل رسالة نصية، وسيتم إرسالها للجميع مع تقرير بالنتائج.',
     keyboard: [
       [{ text: '🚀 بدء إذاعة', callback_data: 'a:bcstart' }],
       [{ text: '↩️ رجوع للوحة', callback_data: 'apanel' }]
@@ -83,8 +83,7 @@ export function adminStatsMenu(db) {
     '📆 النشطون هذا الشهر: <b>' + activeMonth + '</b>\n' +
     '🚫 المحظورون: <b>' + db.findBanned().length + '</b>\n\n' +
     '🤖 طلبات الذكاء الاصطناعي: <b>' + (s.ai || 0) + '</b>\n' +
-    '🎨 صور مصممة: <b>' + (s.images || 0) + '</b>\n' +
-    '🖼️ صور معدلة: <b>' + (s.edits || 0) + '</b>\n' +
+    '🪶 عبارات مولدة: <b>' + (s.phrases || 0) + '</b>\n' +
     '💻 أكواد مولدة: <b>' + (s.codes || 0) + '</b>\n' +
     '📣 إذاعات: <b>' + (s.broadcasts || 0) + '</b>\n' +
     '⚡ طلبات اليوم: <b>' + aiToday + '</b>\n\n' +
@@ -133,10 +132,7 @@ export function adminProviderMenu(db) {
     { text: '🧮 تعيين النموذج يدوياً', callback_data: 'a:provmodel' }
   ]);
   rows.push([{ text: '♻️ إعادة تعليمات النظام الافتراضية', callback_data: 'a:provsysr' }]);
-  rows.push([
-    { text: (st.imagesEnabled !== false ? '🎨 الصور: مفعلة' : '🚫 الصور: معطلة'), callback_data: 'a:imgtoggle' },
-    { text: (st.codeEnabled !== false ? '💻 الأكواد: مفعلة' : '🚫 الأكواد: معطلة'), callback_data: 'a:codetoggle' }
-  ]);
+  rows.push([{ text: (st.codeEnabled !== false ? '💻 الأكواد: مفعلة' : '🚫 الأكواد: معطلة'), callback_data: 'a:codetoggle' }]);
   rows.push([{ text: '↩️ رجوع للوحة', callback_data: 'apanel' }]);
   const names = providers.map(function (p) { return (p.active ? '🟢 ' : '⚪ ') + p.name; }).join(' | ');
   return {

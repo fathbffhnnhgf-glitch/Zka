@@ -1,6 +1,5 @@
 // وحدة كتابة ومراجعة الأكواد بجميع اللغات
 // جميع العمليات تمر عبر نموذج المحادثة مع تعليمات نظام متخصصة (وضع code)
-import { esc } from './util.js';
 
 export const CODE_LANGUAGES = [
   { id: 'cdl_js', label: 'JavaScript / Node.js' },
@@ -42,12 +41,11 @@ export function buildCodeMessage(taskPrompt, language, userText) {
   return taskPrompt + langPart + ':\n' + userText;
 }
 
-// تنسيق رد الأكواد: كشف تلقائي لوجود كتل أكواد + تهريب HTML
-// (حتى لا يكسر محتوى الكود الذي يحتوي < أو & تحليل رسالة HTML)
+// تنسيق رد الأكواد: كشف تلقائي لوجود كتل أكواد وإضافة تلميح النسخ
 export function formatCodeReply(content) {
   let text = content;
   if (!text.includes('```')) {
     text = '```\n' + text + '\n```';
   }
-  return esc(text);
+  return text;
 }

@@ -1,916 +1,578 @@
-// ملف التشغيل الرئيسي — يربط كل الوحدات ويعمل البوت
-import { Bot, InlineKeyboard, InputFile } from 'grammy';
+// بوت Telegram: محادثة نصية وزخرفة حروف وعبارات مولدة بالذكاء الاصطناعي.
+import { Bot, InputFile } from 'grammy';
 import config from './config.js';
 import JsonDB from './db.js';
 import AIProvider from './provider.js';
-import { TOOLS, TOOLS_PER_PAGE, mainMenu, toolMenu, languageMenu, defaultToolState } from './menus.js';
-import { STYLE_PRESETS, SIZE_PRESETS, EDIT_PRESETS, generateImage, editImage, toInputFile, enhancePrompt } from './images.js';
-import { CODE_LANGUAGES, CODE_TASKS, buildCodeMessage, formatCodeReply } from './code.js';
-import { esc, chunk, firstInt, todayKey } from './util.js';
 import {
-  adminPanel, adminStartTextMenu, adminBroadcastMenu, adminStatsMenu, adminChannelsMenu,
-  adminProviderMenu, adminToolsMenu, adminUsersMenu, adminServerMenu
+  CATEGORIES,
+  LANGUAGES,
+  categoryKeyboard,
+  languageKeyboard,
+  buildCategoryPrompt
+} from './menus.js';
+import { splitTelegramText } from './text.js';
+import {
+  DECORATION_LANGUAGES, decorationLanguageKeyboard, decorateText, decorationOptionsKeyboard, decorationSectionsKeyboard, getDecorationSection, buildDecorationPrompt
+} from './text-decoration.js';
+import { generateUniquePhrase } from './phrases.js';
+import {
+  adminPanel, adminStartTextMenu, adminBroadcastMenu, adminStatsMenu,
+  adminChannelsMenu, adminProviderMenu, adminToolsMenu, adminUsersMenu, adminServerMenu
 } from './admin.js';
 
 const db = new JsonDB(config.dbFile);
 const ai = new AIProvider(db);
+const bot = new Bot(config.botToken || '');
 
-// فحص صارم للتوكن قبل إنشاء كائن البوت (يمنع انهيار grammy برسالة Empty token! غامضة)
-if (!config.botToken) {
-  console.error('');
-  console.error('=================================================');
-  console.error('  ❌ خطأ: توكن البوت BOT_TOKEN غير مضبوط!');
-  console.error('=================================================');
-  console.error('');
-  console.error('الحلول الممكنة (اختر واحدة):');
-  console.error('');
-  console.error('1) أنشئ ملفاً باسم .env بجانب ملف index.js وضع فيه سطراً مثل:');
-  console.error('     BOT_TOKEN=123456789:ABCdefGHIتوكنك_من_BotFather');
-  console.error('     DEV_IDS=معرفك_الرقمي');
-  console.error('     AI_API_KEY=مفتاح_المزود');
-  console.error('');
-  console.error('2) أو من لوحة الاستضافة (KataBump/Pterodactyl):');
-  console.error('     افتح تبويب Startup ثم Variables وأضف متغيراً:');
-  console.error('     الاسم: BOT_TOKEN  القيمة: التوكن، ثم أعد تشغيل السيرفر.');
-  console.error('');
-  console.error('3) أو شغّل مباشرة من الطرفية:');
-  console.error('     BOT_TOKEN="التوكن" node index.js');
-  console.error('');
-  console.error('احصل على التوكن من بوت BotFather في تليجرام عبر الأمر /mybots');
-  process.exit(1);
-}
-if (config.devIds.length === 0) {
-  console.warn('⚠️ تنبيه: لم يتم ضبط DEV_IDS — لن يتمكن أحد من فتح لوحة تحكم المطور.');
-}
-if (config.providers.length === 0) {
-  console.warn('⚠️ تنبيه: لم يتم ضبط AI_API_KEY — ميزات الذكاء الاصطناعي لن تعمل حتى ضبط المفتاح.');
+function activeKey(userId) {
+  return 'active-category:' + userId;
 }
 
-const bot = new Bot(config.botToken);
-
-// افتراضياً: كل الرسائل والتعديلات تُفسَّر كـ HTML
-// (يمنع ظهور وسوم مثل <b> كنص خام داخل المحادثة)
-bot.api.config.use(function (prev, method, payload, signal) {
-  if ((method === 'sendMessage' || method === 'editMessageText' || method === 'replyWithPhoto' || method === 'editMessageCaption') && payload.parse_mode === undefined) {
-    payload.parse_mode = 'HTML';
+function getActive(userId) {
+  const key = activeKey(userId);
+  const saved = db.getState(key);
+  if (saved && ['decorate', 'phrases'].includes(saved.category) && saved.expiresAt && saved.expiresAt < Date.now()) {
+    db.clearState(key);
+    return null;
   }
-  return prev(method, payload, signal);
-});
-
-const DEFAULT_START_TEXT = '👋 أهلاً بك {name} في ' + config.appName + '!\n\n🤖 مساعدك الذكي المتكامل: محادثة، تصميم صور، تعديل صور، وأكواد بجميع اللغات.\n👇 اختر أداة من الأزرار بالأسفل';
-
-// ---------- أدوات مساعدة عامة ----------
-function isDev(ctx) {
-  return config.devIds.includes(ctx.from && ctx.from.id);
+  if (saved && typeof saved === 'object' && CATEGORIES[saved.category]) return saved;
+  if (typeof saved === 'string' && CATEGORIES[saved]) return { category: saved, language: null };
+  return null;
 }
 
-async function isMember(ctx, handle) {
-  try {
-    const member = await ctx.api.getChatMember(handle, ctx.from.id);
-    return ['member', 'administrator', 'creator'].includes(member.status);
-  } catch (e) {
-    return true; // إذا فشل الفحص (مثلاً قناة خاصة) نسمح بالمرور
+async function showMenu(ctx, edit = false) {
+  const name = ctx.from && ctx.from.first_name ? ctx.from.first_name : 'صديقي';
+  const text = 'أهلاً ' + name + '، اختر قسماً أو أرسل سؤالك مباشرة.\n\n• زخرفة النصوص: كل حرف يتغير إلى شكل Unicode مزخرف قابل للنسخ.\n• عبارات منوعة: عبارة قصيرة من سطرين، مزخرفة ومولدة بالذكاء الاصطناعي دون تكرار.\n• يمكنك استخدام الذكاء الاصطناعي أيضاً للمحادثة والكتابة والترجمة والشرح.';
+  const options = { reply_markup: categoryKeyboard() };
+  if (edit && ctx.callbackQuery && ctx.callbackQuery.message) await ctx.editMessageText(text, options);
+  else await ctx.reply(text, options);
+}
+
+function selectedKeyboard() {
+  return { inline_keyboard: [[{ text: '↩️ تغيير القسم', callback_data: 'menu' }]] };
+}
+
+
+async function showDecorationMenu(ctx, edit = false) {
+  const text = '🪄 اختر نوع المحتوى الذي تريد توليده بالذكاء الاصطناعي، ثم أرسل طلبك ليصلك النص جاهزاً للنسخ.';
+  const options = { reply_markup: decorationSectionsKeyboard() };
+  if (edit) await ctx.editMessageText(text, options);
+  else await ctx.reply(text, options);
+}
+
+async function showDecorationLanguages(ctx, page = 0, edit = false) {
+  const text = '✨ اختر لغة النص من القائمة، ثم أرسل النص لتحصل على 30 زخرفة للحروف نفسها مع رموز مميزة. اضغط رقم النمط لإرسال نسخته وحدها ونسخها.';
+  const options = { reply_markup: decorationLanguageKeyboard(page) };
+  if (edit) await ctx.editMessageText(text, options);
+  else await ctx.reply(text, options);
+}
+
+
+
+
+async function sendDecorations(ctx, variants) {
+  await ctx.reply('هذه 30 زخرفة للحروف. اختر رقم النمط من الأزرار ليُرسل لك وحده وتتمكن من نسخه بسهولة.');
+  for (let offset = 0; offset < variants.length; offset += 5) {
+    const group = variants.slice(offset, offset + 5);
+    const lines = group.map((variant) => String(variant.id).padStart(2, '0') + ' · ' + variant.label + ': ' + variant.value);
+    const options = offset + 5 >= variants.length ? { reply_markup: decorationOptionsKeyboard() } : undefined;
+    await ctx.reply(lines.join('\n'), options);
+    if (offset + 5 < variants.length) await new Promise((resolve) => setTimeout(resolve, 1050));
   }
 }
 
-async function checkGates(ctx) {
-  const u = db.getUser(ctx.from.id);
-  if (u.banned) {
-    await ctx.reply('🚫 <b>أنت محظور من استخدام هذا البوت.</b>');
+function isDeveloper(userId) {
+  return config.devIds.includes(Number(userId));
+}
+
+async function checkAccess(ctx) {
+  const user = db.getUser(ctx.from.id);
+  if (user.banned) {
+    await ctx.reply('لا يمكنك استخدام هذا البوت حالياً.');
     return false;
   }
-  if (db.data.settings.maintenance && !isDev(ctx)) {
-    await ctx.reply('🛠️ <b>البوت تحت الصيانة حالياً.</b>\nيرجى المحاولة لاحقاً.');
+  const settings = db.data.settings || {};
+  if (settings.maintenance && !isDeveloper(ctx.from.id)) {
+    await ctx.reply('البوت تحت الصيانة حالياً. يرجى المحاولة لاحقاً.');
     return false;
   }
-  const st = db.data.settings;
-  if (st.forceSub !== false && db.getChannels().length > 0 && !isDev(ctx)) {
-    for (const ch of db.getChannels()) {
-      if (!(await isMember(ctx, ch))) {
-        const kb = new InlineKeyboard().url('📢 انضم الآن', 'https://t.me/' + ch.replace('@', ''));
-        await ctx.reply('📢 <b>يجب الاشتراك في القناة أولاً لاستخدام البوت.</b>', { reply_markup: kb });
-        return false;
+  const channels = db.getChannels();
+  if (settings.forceSub !== false && channels.length && !isDeveloper(ctx.from.id)) {
+    for (const channel of channels) {
+      try {
+        const member = await ctx.api.getChatMember(channel, ctx.from.id);
+        const joined = ['member', 'administrator', 'creator'].includes(member.status) || (member.status === 'restricted' && member.is_member);
+        if (!joined) {
+          const buttons = channels.filter((item) => !String(item).startsWith('-')).map((item) => [{
+            text: 'الانضمام إلى ' + String(item),
+            url: 'https://t.me/' + String(item).replace(/^@/, '')
+          }]);
+          await ctx.reply('للمتابعة، اشترك في القناة المطلوبة ثم أرسل رسالتك مرة أخرى.' + (buttons.length ? '' : '\nالقناة: ' + channel), {
+            reply_markup: buttons.length ? { inline_keyboard: buttons } : undefined
+          });
+          return false;
+        }
+      } catch (_) {
+        // عند تعذر فحص القناة لا نمنع المستخدم احتياطياً.
       }
     }
   }
   return true;
 }
 
-function checkDailyLimit(ctx) {
-  const u = db.getUser(ctx.from.id);
-  const today = todayKey();
-  const used = (u.dailyUsage && u.dailyUsage[today]) || 0;
-  const limit = u.dailyLimit !== null && u.dailyLimit !== undefined ? u.dailyLimit : config.limits.defaultDaily;
+async function consumeDailyUsage(ctx) {
+  const user = db.getUser(ctx.from.id);
+  const today = new Date().toISOString().slice(0, 10);
+  const used = Number(user.dailyUsage && user.dailyUsage[today]) || 0;
+  const limit = user.dailyLimit === null || user.dailyLimit === undefined
+    ? config.limits.defaultDaily
+    : Number(user.dailyLimit);
   if (limit > 0 && used >= limit) {
-    return { ok: false, msg: '⚠️ <b>وصلت الحد اليومي للاستخدام</b> (' + limit + ' طلب).\nعد للغد أو تواصل مع المطور.' };
+    await ctx.reply('وصلت إلى الحد اليومي وهو ' + limit + ' طلباً. حاول مجدداً غداً.');
+    return false;
   }
-  u.dailyUsage = u.dailyUsage || {};
-  u.dailyUsage[today] = used + 1;
-  db.save();
-  return { ok: true };
+  user.dailyUsage = user.dailyUsage || {};
+  user.dailyUsage[today] = used + 1;
+  await db.save();
+  return true;
 }
 
-function toolState(ctx) {
-  const u = db.getUser(ctx.from.id);
-  if (!u.toolState) u.toolState = defaultToolState();
-  return u.toolState;
+function adminActionKey(userId) {
+  return 'admin-action:' + userId;
 }
 
-function saveDb() { return db.save(); }
-
-function toolEnabled(n) {
-  const disabled = db.data.settings.disabledTools || {};
-  return !disabled[n];
+function getAdminAction(userId) {
+  const action = db.getState(adminActionKey(userId));
+  return action && typeof action === 'object' ? action : null;
 }
 
-async function startMain(ctx) {
-  const name = ctx.from.first_name || ctx.from.username || 'صديقي';
-  const st = db.data.settings;
-  const menu = mainMenu(db, 0, name, st.startText || DEFAULT_START_TEXT);
-  await ctx.reply(menu.text, { reply_markup: { inline_keyboard: menu.keyboard } });
+function adminView(db, section = 'panel', page = 0) {
+  if (section === 'start') return adminStartTextMenu(db);
+  if (section === 'broadcast') return adminBroadcastMenu(db);
+  if (section === 'stats') return adminStatsMenu(db);
+  if (section === 'channels') return adminChannelsMenu(db);
+  if (section === 'provider') return adminProviderMenu(db);
+  if (section === 'tools') return adminToolsMenu(db, page);
+  if (section === 'users') return adminUsersMenu(db);
+  if (section === 'server') return adminServerMenu(db);
+  return adminPanel(db, page);
 }
 
-// ---------- /start ----------
+async function showAdminView(ctx, section = 'panel', edit = false, page = 0) {
+  if (!isDeveloper(ctx.from.id)) {
+    await ctx.reply('هذا الأمر مخصص للمطور فقط. أضف رقم حسابك إلى DEV_IDS في ملف .env ثم أعد تشغيل البوت.');
+    return false;
+  }
+  const view = adminView(db, section, page);
+  const options = { reply_markup: { inline_keyboard: view.keyboard }, parse_mode: 'HTML' };
+  if (edit && ctx.callbackQuery && ctx.callbackQuery.message) await ctx.editMessageText(view.text, options);
+  else await ctx.reply(view.text, options);
+  return true;
+}
+
+bot.command('admin', async (ctx) => {
+  await showAdminView(ctx);
+});
+
+bot.command('panel', async (ctx) => {
+  await showAdminView(ctx);
+});
+
 bot.command('start', async (ctx) => {
   db.touchUser(ctx.from);
-  db.save();
-  if (!(await checkGates(ctx))) return;
-  await startMain(ctx);
+  await db.save();
+  if (!(await checkAccess(ctx))) return;
+  await showMenu(ctx);
 });
 
-// ---------- أوامر سريعة ----------
-bot.command('menu', async (ctx) => { if (await checkGates(ctx)) await startMain(ctx); });
+bot.command('menu', async (ctx) => {
+  if (!(await checkAccess(ctx))) return;
+  await showMenu(ctx);
+});
+
+
+bot.command('phrases', async (ctx) => {
+  if (!(await checkAccess(ctx))) return;
+  db.setState(activeKey(ctx.from.id), { category: 'phrases', expiresAt: Date.now() + 60 * 60 * 1000 });
+  await db.save();
+  await ctx.reply('🪶 أرسل أي كلمة أو موضوع اختياري، أو أرسل «ابدأ» لأولد لك عبارة قصيرة مزخرفة من سطرين.', { reply_markup: selectedKeyboard() });
+});
+
+bot.command('decorate', async (ctx) => {
+  if (!(await checkAccess(ctx))) return;
+  db.setState(activeKey(ctx.from.id), { category: 'decorate', step: 'menu', expiresAt: Date.now() + 60 * 60 * 1000 });
+  await db.save();
+  await showDecorationMenu(ctx);
+});
+
+bot.command('help', async (ctx) => {
+  await ctx.reply('طريقة الاستخدام:\n1. اختر «زخرفة النصوص»، حدد اللغة، ثم أرسل النص لتحصل على 30 زخرفة حقيقية للحروف نفسها.\n2. اختر «عبارات منوعة» أو استخدم /phrases لتوليد عبارة قصيرة مزخرفة من سطرين دون تكرار.\n3. استخدم الأقسام الأخرى للمحادثة والشرح والترجمة والكتابة.\n\nالأوامر:\n/start أو /menu — عرض الأقسام\n/phrases — عبارات منوعة\n/decorate — زخرفة النصوص\n/help — طريقة الاستخدام\n/clear — مسح ذاكرة القسم الحالي\n/cancel — إلغاء اختيار القسم');
+});
+
 bot.command('clear', async (ctx) => {
-  await ai.clearAllHistory(ctx.from.id);
-  await ctx.reply('🧹 تم مسح كل ذاكرة المحادثة الخاصة بك.');
-});
-bot.command('myid', async (ctx) => {
-  await ctx.reply('🆔 معرفك: <code>' + ctx.from.id + '</code>');
-});
-bot.command('panel', async (ctx) => {
-  if (!isDev(ctx)) return;
-  const p = adminPanel(db, 0);
-  await ctx.reply(p.text, { reply_markup: { inline_keyboard: p.keyboard } });
-});
-bot.command('stats', async (ctx) => {
-  if (!isDev(ctx)) return;
-  const p = adminStatsMenu(db);
-  await ctx.reply(p.text, { reply_markup: { inline_keyboard: p.keyboard } });
-});
-
-// ---------- معالجة نصوص المستخدم (رسائل عادية) ----------
-bot.on('message:text', async (ctx) => {
-  db.touchUser(ctx.from);
-  const state = db.getState('ctx_' + ctx.from.id);
-
-  // حالات المطور
-  if (isDev(ctx) && state) {
-    const handled = await handleDevTextInput(ctx, state);
-    if (handled) return;
-  }
-
-  // حالة إرسال صورة للتعديل
-  const ts = toolState(ctx);
-  if (ts.editPhoto) {
-    await handleEditWithPrompt(ctx, ts, ctx.message.text);
-    return;
-  }
-
-  if (!(await checkGates(ctx))) return;
-  const lim = checkDailyLimit(ctx);
-  if (!lim.ok) { await ctx.reply(lim.msg); return; }
-
-  // رسالة نصية عامة: توجّه لأداة المحادثة حسب آخر أداة مختارة أو المحادثة العامة
-  const mode = ts.mode || 'g';
-  try {
-    const waitMsg = await ctx.reply('⏳ <b>جاري المعالجة …</b>');
-    const toolN = ts.tool;
-    const label = toolN !== null && toolN !== undefined && TOOLS[toolN] ? TOOLS[toolN][0] : 'المساعد الذكي';
-    const result = await ai.chatWithMemory(ctx.from.id, mode, ctx.message.text);
-    db.bumpStat('ai');
-    const u = db.getUser(ctx.from.id);
-    if (mode === 'c') u.stats.codes = (u.stats.codes || 0) + 1;
-    db.save();
-    const text = '🧩 <b>' + esc(label) + '</b>\n\n' + formatCodeReply(result.content);
-    await ctx.api.editMessageText(ctx.chat.id, waitMsg.message_id, text.slice(0, 4096), { parse_mode: 'HTML' });
-  } catch (e) {
-    db.logError('text', e.message);
-    db.save();
-    await ctx.reply('❌ <b>حدث خطأ:</b>\n' + esc(e.message));
+  const active = getActive(ctx.from.id);
+  if (active && CATEGORIES[active.category]) {
+    await ai.clearHistory(ctx.from.id, CATEGORIES[active.category].mode);
+    await ctx.reply('تم مسح ذاكرة قسم «' + CATEGORIES[active.category].label + '».');
+  } else {
+    await ai.clearHistory(ctx.from.id);
+    await ctx.reply('تم مسح سجل المحادثة.');
   }
 });
 
-// ---------- استقبال الصور للتعديل ----------
-bot.on('message:photo', async (ctx) => {
-  db.touchUser(ctx.from);
-  if (!(await checkGates(ctx))) return;
-  const st = ai.getSettings();
-  if (!st.imagesEnabled) { await ctx.reply('🚫 ميزة الصور معطلة حالياً.'); return; }
-  const ts = toolState(ctx);
-  const photo = ctx.message.photo[ctx.message.photo.length - 1];
-  const file = await ctx.api.getFile(photo.file_id);
-  const url = 'https://api.telegram.org/file/bot' + config.botToken + '/' + file.file_path;
-  const res = await fetch(url);
-  const buf = Buffer.from(await res.arrayBuffer());
-  ts.editPhoto = photo.file_id;
-  ts.editBuf = buf.toString('base64');
-  saveDb();
-  const rows = [];
-  for (let i = 0; i < EDIT_PRESETS.length; i += 2) {
-    rows.push(EDIT_PRESETS.slice(i, i + 2).map(function (p) {
-      return { text: p.label, callback_data: 'ep:' + i };
-    }));
-  }
-  rows.push([{ text: '📝 كتابة وصف تعديل مخصص', callback_data: 't:15:go' }]);
-  await ctx.reply('🖼️ <b>تم استلام الصورة!</b>\n\nاختر عملية تعديل جاهزة، أو اضغط «وصف مخصص» واكتب التعديل المطلوب نصياً:', { reply_markup: { inline_keyboard: rows } });
+bot.command('cancel', async (ctx) => {
+  db.clearState(activeKey(ctx.from.id));
+  if (isDeveloper(ctx.from.id)) db.clearState(adminActionKey(ctx.from.id));
+  await db.save();
+  await ctx.reply('ألغيت اختيار القسم. يمكنك إرسال رسالة للمحادثة العامة أو اختيار قسم من القائمة.', {
+    reply_markup: categoryKeyboard()
+  });
 });
 
-// ---------- تنفيذ التعديل ----------
-async function handleEditWithPrompt(ctx, ts, prompt) {
-  const waitMsg = await ctx.reply('🖼️⏳ <b>جاري تعديل الصورة …</b>');
-  try {
-    const buf = Buffer.from(ts.editBuf, 'base64');
-    const result = await editImage(ai, buf, prompt);
-    db.bumpStat('edits');
-    const u = db.getUser(ctx.from.id);
-    u.stats.edits = (u.stats.edits || 0) + 1;
-    db.save();
-    await ctx.api.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(function () {});
-    await ctx.replyWithPhoto(toInputFile(result.image), { caption: '✅ تم التعديل بنجاح 🎨' });
-  } catch (e) {
-    db.logError('edit', e.message);
-    db.save();
-    await ctx.reply('❌ <b>فشل التعديل:</b>\n' + esc(e.message));
-  }
-  ts.editPhoto = null;
-  ts.editBuf = null;
-  saveDb();
-}
-
-// ---------- معالج الأزرار (callback queries) ----------
 bot.on('callback_query:data', async (ctx) => {
-  const data = ctx.callbackQuery.data;
-  db.touchUser(ctx.from);
-  const cb = data.split(':');
-  const head = cb[0];
+  const data = ctx.callbackQuery.data || '';
+  await ctx.answerCallbackQuery();
 
-  try { await ctx.answerCallbackQuery(); } catch (e) { /* تجاهل */ }
-
-  // ---------- القائمة الرئيسية ----------
-  if (head === 'm') {
-    const page = parseInt(cb[1], 10) || 0;
-    const name = ctx.from.first_name || ctx.from.username || 'صديقي';
-    const menu = mainMenu(db, page, name, db.data.settings.startText || DEFAULT_START_TEXT);
-    await ctx.editMessageText(menu.text, { reply_markup: { inline_keyboard: menu.keyboard } });
+  if (data === 'apanel') {
+    await showAdminView(ctx, 'panel', true);
     return;
   }
 
-  // ---------- فتح قائمة أداة ----------
-  if (head === 't' && cb.length === 2) {
-    const n = parseInt(cb[1], 10);
-    if (!TOOLS[n] || !toolEnabled(n)) { await ctx.reply('🚫 هذا القسم معطل حالياً.'); return; }
-    const ts = toolState(ctx);
-    ts.tool = n;
-    ts.mode = TOOLS[n][1];
-    saveDb();
-    const menu = toolMenu(db, n, 0);
-    await ctx.editMessageText(menu.text, { reply_markup: { inline_keyboard: menu.keyboard } });
+  if (data.startsWith('atools:')) {
+    await showAdminView(ctx, 'tools', true, Number(data.slice('atools:'.length)) || 0);
     return;
   }
 
-  // ---------- بدء الاستخدام / الأمثلة ----------
-  if (head === 't' && cb[2] === 'go') {
-    const n = parseInt(cb[1], 10);
-    await ctx.reply('✍️ <b>أرسل طلبك الآن نصياً</b> وسيتم تنفيذه عبر قسم: <b>' + esc(TOOLS[n][0]) + '</b>');
-    return;
-  }
-  if (head === 't' && cb[2] === 'ex') {
-    const n = parseInt(cb[1], 10);
-    const exIdx = parseInt(cb[3], 10) || 0;
-    const example = TOOLS[n][2][exIdx];
-    await runSmartRequest(ctx, n, example);
+  if (data === 'a:chtoggle') {
+    if (!isDeveloper(ctx.from.id)) { await ctx.reply('هذا الخيار للمطور فقط.'); return; }
+    db.data.settings.forceSub = db.data.settings.forceSub === false;
+    await db.save();
+    await showAdminView(ctx, 'channels', true);
     return;
   }
 
-  // ---------- اختيار نمط فني / أبعاد ----------
-  if (head === 'st') {
-    const n = parseInt(cb[1], 10);
-    const ts = toolState(ctx);
-    ts.style = cb[2];
-    saveDb();
-    await ctx.reply('🎨 تم اختيار النمط: <b>' + esc(STYLE_PRESETS[cb[2]].label) + '</b>\nأرسل الآن وصف الصورة نصياً.');
-    return;
-  }
-  if (head === 'sz') {
-    const n = parseInt(cb[1], 10);
-    const ts = toolState(ctx);
-    ts.size = cb[2];
-    saveDb();
-    await ctx.reply('📐 تم اختيار الأبعاد: <b>' + esc(SIZE_PRESETS[cb[2]].label) + '</b>\nأرسل الآن وصف الصورة نصياً.');
+  if (data === 'a:chadd') {
+    if (!isDeveloper(ctx.from.id)) { await ctx.reply('هذا الخيار للمطور فقط.'); return; }
+    db.setState(adminActionKey(ctx.from.id), { type: 'add-channel' });
+    await db.save();
+    await ctx.reply('أرسل الآن معرف القناة أو المجموعة، مثل @mychannel أو -1001234567890.\nيجب أن يكون البوت مشرفاً في القناة حتى يستطيع فحص الاشتراك.');
     return;
   }
 
-  // ---------- أزرار الأكواد ----------
-  if (head === 'ct') {
-    const n = parseInt(cb[1], 10);
-    const taskIdx = parseInt(cb[2], 10);
-    const ts = toolState(ctx);
-    ts.task = taskIdx;
-    saveDb();
-    await ctx.reply('💻 <b>المهمة: ' + esc(CODE_TASKS[taskIdx].label) + '</b>\n\nأرسل الآن المطلب أو الكود نصياً' + (ts.lang ? ' (اللغة الحالية: ' + esc(ts.lang) + ')' : '') + '.');
-    return;
-  }
-  if (head === 'cl') {
-    const n = parseInt(cb[1], 10);
-    const menu = languageMenu(n);
-    await ctx.editMessageText(menu.text, { reply_markup: { inline_keyboard: menu.keyboard } });
-    return;
-  }
-  if (head === 'clp') {
-    const n = parseInt(cb[1], 10);
-    const li = parseInt(cb[2], 10);
-    const ts = toolState(ctx);
-    ts.lang = CODE_LANGUAGES[li].label;
-    saveDb();
-    await ctx.reply('🗂️ تم اختيار اللغة: <b>' + esc(ts.lang) + '</b>\nأرسل الآن مطلبك البرمجي.');
+  if (data.startsWith('a:chdel:')) {
+    if (!isDeveloper(ctx.from.id)) { await ctx.reply('هذا الخيار للمطور فقط.'); return; }
+    const channel = decodeURIComponent(data.slice('a:chdel:'.length));
+    db.removeChannel(channel);
+    await db.save();
+    await showAdminView(ctx, 'channels', true);
     return;
   }
 
-  // ---------- أزرار تعديل الصور الجاهزة ----------
-  if (head === 'ep') {
-    const idx = parseInt(cb[1], 10);
-    const preset = EDIT_PRESETS[idx];
-    const ts = toolState(ctx);
-    if (!ts.editBuf) { await ctx.reply('📷 أرسل صورة أولاً ثم اختر التعديل.'); return; }
-    await handleEditWithPrompt(ctx, ts, preset.prompt);
+  if (data.startsWith('a:chtest:')) {
+    if (!isDeveloper(ctx.from.id)) { await ctx.reply('هذا الخيار للمطور فقط.'); return; }
+    const channel = decodeURIComponent(data.slice('a:chtest:'.length));
+    try {
+      const chat = await ctx.api.getChat(channel);
+      await ctx.reply('✅ القناة صالحة: ' + (chat.title || chat.username || channel) + '\nتأكد من إضافة البوت كمشرف فيها.');
+    } catch (error) {
+      await ctx.reply('❌ تعذر الوصول إلى القناة. تأكد من المعرف ومن أن البوت موجود فيها كمشرف.');
+    }
     return;
   }
 
-  // ---------- مسح السياق ----------
-  if (head === 'clr') {
-    const n = parseInt(cb[1], 10);
-    const mode = TOOLS[n] ? TOOLS[n][1] : 'g';
-    await ai.clearHistory(ctx.from.id, mode);
-    await ctx.reply('🧹 تم مسح سياق هذا القسم.');
-    return;
-  }
-  if (head === 'clrall') {
-    await ai.clearAllHistory(ctx.from.id);
-    await ctx.reply('🧹 تم مسح كل الذاكرة.');
+  if (data === 'a:bcstart') {
+    if (!isDeveloper(ctx.from.id)) { await ctx.reply('هذا الخيار للمطور فقط.'); return; }
+    db.setState(adminActionKey(ctx.from.id), { type: 'broadcast' });
+    await db.save();
+    await ctx.reply('أرسل الآن رسالة الإذاعة النصية، وستصل إلى جميع المستخدمين المسجلين في البوت. أرسل /cancel لإلغاء العملية.');
     return;
   }
 
-  // ---------- عن البوت / noop ----------
-  if (head === 'about') {
-    await ctx.editMessageText('ℹ️ <b>' + esc(config.appName) + '</b>\n\n🤖 بوت ذكاء اصطناعي متكامل:\n• ' + TOOLS.length + ' أداة تفاعلية\n• تصميم وتعديل الصور\n• أكواد بجميع اللغات\n• محادثة ذكية بذاكرة\n\nصُنع بحب 💙');
-    return;
+  if (data.startsWith('a:')) {
+    const adminSections = {
+      astart: 'start', abc: 'broadcast', astats: 'stats', achan: 'channels',
+      aprov: 'provider', atools: 'tools', ausers: 'users', aserv: 'server'
+    };
+    const section = adminSections[data.slice(2)];
+    if (section) {
+      await showAdminView(ctx, section, true);
+      return;
+    }
   }
-  if (head === 'noop') return;
 
-  // ---------- لوحة المطور ----------
-  if (head === 'a') {
-    if (!isDev(ctx)) { await ctx.reply('⛔ هذا القسم للمطور فقط.'); return; }
-    await handleAdminCallback(ctx, cb);
+  if (data === 'menu') {
+    await showMenu(ctx, true);
     return;
   }
-  if (head === 'apanel') {
-    if (!isDev(ctx)) { await ctx.reply('⛔ هذا القسم للمطور فقط.'); return; }
-    const p = adminPanel(db, 0);
-    await ctx.editMessageText(p.text, { reply_markup: { inline_keyboard: p.keyboard } });
+
+  if (data.startsWith('cat:')) {
+    const categoryId = data.slice(4);
+    if (!CATEGORIES[categoryId]) {
+      await ctx.reply('هذا القسم غير متاح. استخدم /menu لاختيار قسم.');
+      return;
+    }
+    if (categoryId === 'code') {
+      await ctx.editMessageText(
+        '💻 اختر لغة البرمجة. وإذا لم تجدها، اختر «سأحدد اللغة في طلبي» واكتب اسمها مع طلبك.',
+        { reply_markup: languageKeyboard() }
+      );
+      return;
+    }
+    if (categoryId === 'phrases') {
+      db.setState(activeKey(ctx.from.id), { category: 'phrases', expiresAt: Date.now() + 60 * 60 * 1000 });
+      await db.save();
+      await ctx.editMessageText('🪶 تم اختيار «عبارات منوعة». أرسل أي موضوع اختياري، وسأولد عبارة قصيرة مزخرفة من سطرين بلا تكرار.', { reply_markup: selectedKeyboard() });
+      return;
+    }
+    if (categoryId === 'decorate') {
+      db.setState(activeKey(ctx.from.id), { category: 'decorate', step: 'menu', expiresAt: Date.now() + 60 * 60 * 1000 });
+      await db.save();
+      await showDecorationMenu(ctx, true);
+      return;
+    }
+    db.setState(activeKey(ctx.from.id), { category: categoryId, language: null });
+    await db.save();
+    await ctx.editMessageText(
+      '✅ تم اختيار «' + CATEGORIES[categoryId].label + '».\n' + CATEGORIES[categoryId].description + '.\n\nأرسل طلبك الآن، ويمكنك تغيير القسم من الزر أدناه.',
+      { reply_markup: selectedKeyboard() }
+    );
     return;
   }
-  if (head === 'atools') {
-    if (!isDev(ctx)) { await ctx.reply('⛔ هذا القسم للمطور فقط.'); return; }
-    const page = parseInt(cb[1], 10) || 0;
-    const p = adminToolsMenu(db, page);
-    await ctx.editMessageText(p.text, { reply_markup: { inline_keyboard: p.keyboard } });
+
+  if (data.startsWith('lang:')) {
+    const languageId = data.slice(5);
+    const language = LANGUAGES.find(([id]) => id === languageId);
+    if (!language) {
+      await ctx.reply('لم أتعرف على اللغة المختارة. اخترها مرة أخرى من /menu.');
+      return;
+    }
+    const languageName = languageId === 'ask' ? null : language[1];
+    db.setState(activeKey(ctx.from.id), { category: 'code', language: languageName });
+    await db.save();
+    await ctx.editMessageText(
+      '✅ تم اختيار قسم كتابة الأكواد' + (languageName ? ' بلغة ' + languageName : '') + '.\nأرسل وصف البرنامج أو الكود الذي تريد شرحه أو تصحيحه.',
+      { reply_markup: selectedKeyboard() }
+    );
     return;
   }
+
+  if (data === 'decsections') {
+    await showDecorationMenu(ctx, true);
+    return;
+  }
+
+  if (data.startsWith('decsec:')) {
+    const sectionId = data.slice('decsec:'.length);
+    const section = getDecorationSection(sectionId);
+    if (!section) {
+      await ctx.reply('هذا القسم غير متاح. استخدم /decorate مرة أخرى.');
+      return;
+    }
+    db.setState(activeKey(ctx.from.id), { category: 'decorate', step: 'prompt', section: sectionId, expiresAt: Date.now() + 60 * 60 * 1000 });
+    await db.save();
+    await ctx.editMessageText('✅ ' + section[1] + '\n' + section[2] + '\n\nأرسل طلبك الآن، وسأرسل النتيجة فقط جاهزة للنسخ.', { reply_markup: { inline_keyboard: [[{ text: '↩️ رجوع لقائمة الزخرفة', callback_data: 'decsections' }], [{ text: '🏠 تغيير القسم', callback_data: 'menu' }]] } });
+    return;
+  }
+
+  if (data.startsWith('declangpage:')) {
+    const page = Number(data.slice('declangpage:'.length));
+    await showDecorationLanguages(ctx, page, true);
+    return;
+  }
+
+  if (data.startsWith('declang:')) {
+    const languageId = data.slice('declang:'.length);
+    const language = DECORATION_LANGUAGES.find(([id]) => id === languageId);
+    if (!language) {
+      await ctx.reply('لم أتعرف على اللغة المختارة. افتح قسم زخرفة النصوص من /menu.');
+      return;
+    }
+    db.setState(activeKey(ctx.from.id), {
+      category: 'decorate',
+      step: 'text',
+      language: languageId,
+      expiresAt: Date.now() + 60 * 60 * 1000
+    });
+    await db.save();
+    await ctx.editMessageText('✅ اخترت لغة «' + language[1] + '». أرسل النص الآن لأنتج 30 نمطاً مختلفاً لزخرفة الحروف.');
+    return;
+  }
+
+  if (data.startsWith('decorpick:')) {
+    const styleId = Number(data.slice('decorpick:'.length));
+    const active = getActive(ctx.from.id);
+    const selected = active && active.category === 'decorate' && Array.isArray(active.lastVariants)
+      ? active.lastVariants.find((item) => item.id === styleId)
+      : null;
+    if (!selected) {
+      await ctx.reply('انتهت صلاحية قائمة الزخارف. اختر «زخرفة النصوص» وأرسل النص مرة أخرى.');
+      return;
+    }
+    await ctx.reply(selected.value);
+    return;
+  }
+
+
+  await ctx.answerCallbackQuery({ text: 'هذا الخيار غير متاح.' }).catch(() => {});
 });
 
-// ---------- تنفيذ الطلب الذكي العام (نص / صورة / كود) ----------
-async function runSmartRequest(ctx, toolN, userText) {
-  if (!(await checkGates(ctx))) return;
-  const lim = checkDailyLimit(ctx);
-  if (!lim.ok) { await ctx.reply(lim.msg); return; }
-  const tool = TOOLS[toolN];
-  const mode = tool[1];
-  const waitMsg = await ctx.reply('⏳ <b>جاري المعالجة …</b>');
-  try {
-    if (mode === 'i') {
-      // توليد صورة
-      const ts = toolState(ctx);
-      const styleKey = ts.style;
-      const sizeKey = ts.size;
-      let prompt;
-      try {
-        prompt = await enhancePrompt(ai, userText, styleKey);
-      } catch (e) {
-        prompt = userText + (styleKey && STYLE_PRESETS[styleKey] ? ', ' + STYLE_PRESETS[styleKey].suffix : '');
-      }
-      const size = sizeKey && SIZE_PRESETS[sizeKey] ? SIZE_PRESETS[sizeKey].size : '1024x1024';
-      const result = await generateImage(ai, prompt, size);
-      db.bumpStat('images');
-      const u = db.getUser(ctx.from.id);
-      u.stats.images = (u.stats.images || 0) + 1;
-      db.save();
-      await ctx.api.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(function () {});
-      await ctx.replyWithPhoto(toInputFile(result.image), { caption: '🎨 <b>' + esc(tool[0]) + '</b>\n📝 ' + esc(userText), parse_mode: 'HTML' });
-      return;
-    }
-    if (mode === 'e') {
-      await ctx.api.deleteMessage(ctx.chat.id, waitMsg.message_id).catch(function () {});
-      await ctx.reply('📷 <b>هذا القسم للتعديل على الصور.</b>\nأرسل صورة أولاً ثم اختر عملية التعديل، أو اكتب وصف التعديل بعد إرسال الصورة.');
-      return;
-    }
-    // محادثة / ترجمة / أكواد
-    let finalText = userText;
-    if (mode === 'c') {
-      const ts = toolState(ctx);
-      finalText = buildCodeMessage(CODE_TASKS[ts.task || 0].prompt, ts.lang, userText);
-    }
-    const result = await ai.chatWithMemory(ctx.from.id, mode, finalText);
-    db.bumpStat('ai');
-    if (mode === 'c') db.bumpStat('codes');
-    const u = db.getUser(ctx.from.id);
-    if (mode === 'c') u.stats.codes = (u.stats.codes || 0) + 1;
-    db.save();
-    const text = '🧩 <b>' + esc(tool[0]) + '</b>\n\n' + formatCodeReply(result.content);
-    await ctx.api.editMessageText(ctx.chat.id, waitMsg.message_id, text.slice(0, 4096), { parse_mode: 'HTML' }).catch(async function () {
-      await ctx.reply(text.slice(0, 4096), { parse_mode: 'HTML' });
-    });
-  } catch (e) {
-    db.logError('smart', e.message);
-    db.save();
-    await ctx.reply('❌ <b>حدث خطأ:</b>\n' + esc(e.message));
-  }
-}
 
-// ---------- معالجة أزرار لوحة المطور ----------
-async function handleAdminCallback(ctx, cb) {
-  const action = cb[1];
-  const st = db.data.settings;
+bot.on('message:text', async (ctx) => {
+  if (!ctx.from || !ctx.chat) return;
+  const text = String(ctx.message.text || '').trim();
+  if (!text) return;
+  if (text.startsWith('/')) {
+    await ctx.reply('الأمر غير معروف. استخدم /help لمعرفة الأوامر المتاحة.');
+    return;
+  }
+  if (!(await checkAccess(ctx))) return;
 
-  switch (action) {
-    case 'astart': {
-      const p = adminStartTextMenu(db);
-      await ctx.editMessageText(p.text, { reply_markup: { inline_keyboard: p.keyboard } });
-      return;
-    }
-    case 'startedit': {
-      db.setState('await_' + ctx.from.id, 'starttext');
-      db.save();
-      await ctx.reply('✏️ أرسل النص الجديد لرسالة /start (استخدم {name} لاسم المستخدم):');
-      return;
-    }
-    case 'startreset': {
-      st.startText = DEFAULT_START_TEXT;
-      db.save();
-      await ctx.reply('♻️ تم استعادة النص الافتراضي.');
-      return;
-    }
-    case 'abc': {
-      const p = adminBroadcastMenu(db);
-      await ctx.editMessageText(p.text, { reply_markup: { inline_keyboard: p.keyboard } });
-      return;
-    }
-    case 'bcstart': {
-      db.setState('await_' + ctx.from.id, 'broadcast');
-      db.save();
-      await ctx.reply('📣 أرسل الآن رسالة الإذاعة (نص / صورة / ملف):');
-      return;
-    }
-    case 'astats': {
-      const p = adminStatsMenu(db);
-      await ctx.editMessageText(p.text, { reply_markup: { inline_keyboard: p.keyboard } });
-      return;
-    }
-    case 'achan': {
-      const p = adminChannelsMenu(db);
-      await ctx.editMessageText(p.text, { reply_markup: { inline_keyboard: p.keyboard } });
-      return;
-    }
-    case 'chadd': {
-      db.setState('await_' + ctx.from.id, 'chadd');
-      db.save();
-      await ctx.reply('➕ أرسل معرف القناة (@username أو -100 ID):');
-      return;
-    }
-    case 'chdel': {
-      const handle = decodeURIComponent(cb[2]);
-      db.removeChannel(handle);
-      db.save();
-      await ctx.reply('🗑️ تم حذف: ' + esc(handle));
-      const p = adminChannelsMenu(db);
-      await ctx.editMessageText(p.text, { reply_markup: { inline_keyboard: p.keyboard } });
-      return;
-    }
-    case 'chtest': {
-      const handle = decodeURIComponent(cb[2]);
-      try {
-        const chat = await ctx.api.getChat(handle);
-        await ctx.reply('✅ البوت يرى القناة: <b>' + esc(chat.title || handle) + '</b>\nتأكد من رفع البوت مشرفاً فيها.');
-      } catch (e) {
-        await ctx.reply('❌ لا يستطيع البوت الوصول للقناة: ' + esc(e.message));
-      }
-      return;
-    }
-    case 'chtoggle': {
-      st.forceSub = st.forceSub === false ? true : false;
-      db.save();
-      await ctx.reply(st.forceSub !== false ? '🟢 تم تفعيل الاشتراك الإجباري' : '🔴 تم تعطيل الاشتراك الإجباري');
-      const p = adminChannelsMenu(db);
-      await ctx.editMessageText(p.text, { reply_markup: { inline_keyboard: p.keyboard } });
-      return;
-    }
-    case 'aprov': {
-      const p = adminProviderMenu(db);
-      await ctx.editMessageText(p.text, { reply_markup: { inline_keyboard: p.keyboard } });
-      return;
-    }
-    case 'provcheck': {
-      await ctx.reply('🩺 جاري الفحص …');
-      const r = await ai.healthCheck();
-      await ctx.reply(r.ok ? '️ الاتصال سليم. ' + esc(r.detail) : '❌ فشل الاتصال: ' + esc(r.detail));
-      return;
-    }
-    case 'provtemp': {
-      const values = [0.3, 0.5, 0.7, 0.9, 1.2];
-      const rows = chunk(values.map(function (v) {
-        return { text: '🌡️ ' + v, callback_data: 'a:tempset:' + v };
-      }), 3);
-      rows.push([{ text: '↩️ رجوع', callback_data: 'a:aprov' }]);
-      await ctx.editMessageText('🎯 اختر درجة الإبداع (Temperature):', { reply_markup: { inline_keyboard: rows } });
-      return;
-    }
-    case 'tempset': {
-      ai.updateSettings({ temperature: parseFloat(cb[2]) });
-      await ctx.reply('✅ تم ضبط الحرارة إلى ' + cb[2]);
-      return;
-    }
-    case 'provmax': {
-      const values = [512, 1024, 2048, 4096];
-      const rows = chunk(values.map(function (v) {
-        return { text: '📏 ' + v, callback_data: 'a:maxset:' + v };
-      }), 2);
-      rows.push([{ text: '↩️ رجوع', callback_data: 'a:aprov' }]);
-      await ctx.editMessageText('📏 اختر الحد الأقصى للتوكنات:', { reply_markup: { inline_keyboard: rows } });
-      return;
-    }
-    case 'maxset': {
-      ai.updateSettings({ maxTokens: parseInt(cb[2], 10) });
-      await ctx.reply('✅ تم ضبط التوكنات إلى ' + cb[2]);
-      return;
-    }
-    case 'provmem': {
-      const values = [5, 10, 20, 40, 60];
-      const rows = chunk(values.map(function (v) {
-        return { text: '🧠 ' + v + ' رسالة', callback_data: 'a:memset:' + v };
-      }), 3);
-      rows.push([{ text: '↩️ رجوع', callback_data: 'a:aprov' }]);
-      await ctx.editMessageText('🧠 اختر عدد الرسائل المحفوظة في ذاكرة كل مستخدم:', { reply_markup: { inline_keyboard: rows } });
-      return;
-    }
-    case 'memset': {
-      ai.updateSettings({ memoryLimit: parseInt(cb[2], 10) });
-      await ctx.reply('✅ تم ضبط الذاكرة إلى ' + cb[2] + ' رسالة');
-      return;
-    }
-    case 'provsyse': {
-      db.setState('await_' + ctx.from.id, 'sysprompt');
-      db.save();
-      await ctx.reply('📝 أرسل تعليمات النظام الجديدة (System Prompt):');
-      return;
-    }
-    case 'provsysr': {
-      ai.updateSettings({ systemPrompt: null });
-      await ctx.reply('♻️ تمت استعادة تعليمات النظام الافتراضية.');
-      return;
-    }
-    case 'provmodel': {
-      db.setState('await_' + ctx.from.id, 'modelname');
-      db.save();
-      await ctx.reply('🧮 أرسل اسم النموذج (مثال: gpt-4o-mini) أو «افتراضي» لإلغاء التخصيص:');
-      return;
-    }
-    case 'provsel': {
-      const idx = parseInt(cb[2], 10) || 0;
-      ai.updateSettings({ providerIndex: idx });
-      await ctx.reply('✅ تم اختيار المزود: ' + esc(config.providers[idx] ? config.providers[idx].name : ''));
-      const p = adminProviderMenu(db);
-      await ctx.editMessageText(p.text, { reply_markup: { inline_keyboard: p.keyboard } });
-      return;
-    }
-    case 'imgtoggle': {
-      ai.updateSettings({ imagesEnabled: st.imagesEnabled === false });
-      await ctx.reply(st.imagesEnabled !== false ? '🎨 تم تفعيل أدوات الصور' : '🚫 تم تعطيل أدوات الصور');
-      return;
-    }
-    case 'codetoggle': {
-      ai.updateSettings({ codeEnabled: st.codeEnabled === false });
-      await ctx.reply(st.codeEnabled !== false ? '💻 تم تفعيل أدوات الأكواد' : '🚫 تم تعطيل أدوات الأكواد');
-      return;
-    }
-    case 'atools': {
-      const p = adminToolsMenu(db, 0);
-      await ctx.editMessageText(p.text, { reply_markup: { inline_keyboard: p.keyboard } });
-      return;
-    }
-    case 'ttoggle': {
-      const n = parseInt(cb[2], 10);
-      st.disabledTools = st.disabledTools || {};
-      if (st.disabledTools[n]) delete st.disabledTools[n]; else st.disabledTools[n] = true;
-      db.save();
-      const page = Math.floor(n / 5);
-      const p = adminToolsMenu(db, page);
-      await ctx.editMessageText(p.text, { reply_markup: { inline_keyboard: p.keyboard } });
-      return;
-    }
-    case 'tedit': {
-      const n = parseInt(cb[2], 10);
-      db.setState('await_' + ctx.from.id, 'tooltext_' + n);
-      db.save();
-      await ctx.reply('✏️ أرسل النص الجديد للقسم #' + (n + 1) + ':');
-      return;
-    }
-    case 'trename': {
-      const n = parseInt(cb[2], 10);
-      st.toolTexts = st.toolTexts || {};
-      delete st.toolTexts[n];
-      db.save();
-      await ctx.reply('♻️ تمت استعادة النص الأصلي للقسم #' + (n + 1));
-      return;
-    }
-    case 'ausers': {
-      const p = adminUsersMenu(db);
-      await ctx.editMessageText(p.text, { reply_markup: { inline_keyboard: p.keyboard } });
-      return;
-    }
-    case 'ufind': {
-      db.setState('await_' + ctx.from.id, 'ufind');
-      db.save();
-      await ctx.reply('🔍 أرسل معرف المستخدم (ID):');
-      return;
-    }
-    case 'uban': {
-      db.setState('await_' + ctx.from.id, 'uban');
-      db.save();
-      await ctx.reply('🚫 أرسل معرف المستخدم لحظره:');
-      return;
-    }
-    case 'uunban': {
-      db.setState('await_' + ctx.from.id, 'uunban');
-      db.save();
-      await ctx.reply('✅ أرسل معرف المستخدم لفك حظره:');
-      return;
-    }
-    case 'ulist': {
-      const banned = db.findBanned();
-      if (banned.length === 0) { await ctx.reply('لا يوجد محظورون ✅'); return; }
-      await ctx.reply('📋 المحظورون:\n' + banned.map(function (u) { return '• <code>' + u.id + '</code>'; }).join('\n'));
-      return;
-    }
-    case 'ulimit': {
-      db.setState('await_' + ctx.from.id, 'ulimit');
-      db.save();
-      await ctx.reply('🔢 أرسل: ID المستخدم ثم الحد اليومي (مثال: 123456789 100) أو الحد 0 للغير محدود:');
-      return;
-    }
-    case 'udm': {
-      db.setState('await_' + ctx.from.id, 'udm');
-      db.save();
-      await ctx.reply('✉️ أرسل: ID المستخدم ثم مسافة ثم نص الرسالة:');
-      return;
-    }
-    case 'uwipe': {
-      db.setState('await_' + ctx.from.id, 'uwipe');
-      db.save();
-      await ctx.reply('🧹 أرسل معرف المستخدم لمسح ذاكرته:');
-      return;
-    }
-    case 'aserv': {
-      const p = adminServerMenu(db);
-      await ctx.editMessageText(p.text, { reply_markup: { inline_keyboard: p.keyboard } });
-      return;
-    }
-    case 'maint': {
-      st.maintenance = !st.maintenance;
-      db.save();
-      await ctx.reply(st.maintenance ? '🟠 تم تفعيل وضع الصيانة' : '🟢 تم إيقاف وضع الصيانة');
-      return;
-    }
-    case 'logs': {
-      const logs = db.getLogs(15);
-      if (logs.length === 0) { await ctx.reply('📜 لا توجد أخطاء مسجلة ✅'); return; }
-      await ctx.reply('📜 <b>آخر الأخطاء:</b>\n' + logs.map(function (l) { return '• [' + l.t.slice(0, 16) + '] (' + esc(l.src) + ') ' + esc(l.msg.slice(0, 120)); }).join('\n'));
-      return;
-    }
-    case 'logsclear': {
-      db.clearLogs();
-      db.save();
-      await ctx.reply('🧹 تم مسح السجل.');
-      return;
-    }
-    case 'backup': {
-      const json = db.exportAll();
-      await ctx.replyWithDocument(new InputFile(Buffer.from(json, 'utf8'), 'backup-' + Date.now() + '.json'), { caption: '💾 نسخة احتياطية كاملة' });
-      return;
-    }
-    case 'restore': {
-      db.setState('await_' + ctx.from.id, 'restore');
-      db.save();
-      await ctx.reply('📥 أرسل الآن ملف JSON للنسخة الاحتياطية (كملف مستند):');
-      return;
-    }
-    case 'reload': {
-      await ctx.reply('🔄 تمت إعادة تحميل الإعدادات من قاعدة البيانات.');
-      return;
-    }
-    default: {
-      await ctx.reply('❓ أمر غير معروف: ' + esc(data));
-    }
-  }
-}
+  db.touchUser(ctx.from);
+  await db.save();
 
-// ---------- معالجة نصوص المطور الحساسة ----------
-async function handleDevTextInput(ctx, state) {
-  const st = db.data.settings;
-  const text = ctx.message.text;
-
-  if (state === 'starttext') {
-    st.startText = text;
-    db.clearState('await_' + ctx.from.id);
-    db.save();
-    await ctx.reply('✅ تم حفظ رسالة /start الجديدة:\n\n' + esc(text));
-    return true;
-  }
-  if (state === 'broadcast') {
-    db.clearState('await_' + ctx.from.id);
-    db.save();
-    await doBroadcast(ctx, ctx.message);
-    return true;
-  }
-  if (state === 'chadd') {
-    db.addChannel(text.trim());
-    db.clearState('await_' + ctx.from.id);
-    db.save();
-    await ctx.reply('✅ تمت إضافة: <code>' + esc(text.trim()) + '</code>');
-    return true;
-  }
-  if (state === 'sysprompt') {
-    ai.updateSettings({ systemPrompt: text });
-    db.clearState('await_' + ctx.from.id);
-    await ctx.reply('✅ تم حفظ تعليمات النظام.');
-    return true;
-  }
-  if (state === 'modelname') {
-    ai.updateSettings({ activeModel: text.trim() === 'افتراضي' ? null : text.trim() });
-    db.clearState('await_' + ctx.from.id);
-    await ctx.reply('✅ تم ضبط النموذج: ' + esc(text.trim()));
-    return true;
-  }
-  if (state === 'tooltext_' + '') { /* غير مستخدم */ }
-  if (state && state.indexOf('tooltext_') === 0) {
-    const n = parseInt(state.replace('tooltext_', ''), 10);
-    st.toolTexts = st.toolTexts || {};
-    st.toolTexts[n] = text;
-    db.clearState('await_' + ctx.from.id);
-    db.save();
-    await ctx.reply('✅ تم تحديث نص القسم #' + (n + 1));
-    return true;
-  }
-  if (state === 'ufind') {
-    db.clearState('await_' + ctx.from.id);
-    db.save();
-    const id = firstInt(text);
-    const u = id !== null ? db.data.users[id] : null;
-    if (!u) { await ctx.reply('❌ المستخدم غير موجود.'); return true; }
-    await ctx.reply('👤 <b>بيانات المستخدم</b>\n• ID: <code>' + u.id + '</code>\n• الاسم: ' + esc(u.firstName || '-') + '\n• اليوزر: @' + esc(u.username || '-') + '\n• محظور: ' + (u.banned ? 'نعم' : 'لا') + '\n• الطلبون اليوم: ' + ((u.dailyUsage && u.dailyUsage[todayKey()]) || 0) + '\n• انضم: ' + esc(u.joinedAt ? u.joinedAt.slice(0, 10) : '-'));
-    return true;
-  }
-  if (state === 'uban' || state === 'uunban') {
-    db.clearState('await_' + ctx.from.id);
-    db.save();
-    const id = firstInt(text);
-    if (id === null || !db.data.users[id]) { await ctx.reply('❌ المستخدم غير موجود.'); return true; }
-    db.data.users[id].banned = state === 'uban';
-    db.save();
-    await ctx.reply(state === 'uban' ? '🚫 تم حظر المستخدم.' : '✅ تم فك الحظر.');
-    return true;
-  }
-  if (state === 'ulimit') {
-    db.clearState('await_' + ctx.from.id);
-    db.save();
-    const parts = text.trim().split(/\s+/);
-    const id = firstInt(parts[0]);
-    const lim = firstInt(parts.slice(1).join(' '));
-    if (id === null || lim === null || !db.data.users[id]) { await ctx.reply('❌ صيغة غير صحيحة أو مستخدم غير موجود.'); return true; }
-    db.data.users[id].dailyLimit = lim;
-    db.save();
-    await ctx.reply('✅ تم ضبط الحد اليومي للمستخدم ' + id + ' إلى ' + (lim === 0 ? 'غير محدود' : lim));
-    return true;
-  }
-  if (state === 'udm') {
-    db.clearState('await_' + ctx.from.id);
-    db.save();
-    const sp = text.indexOf(' ');
-    const idStr = sp > 0 ? text.slice(0, sp) : text;
-    const msg = sp > 0 ? text.slice(sp + 1) : '';
-    const id = firstInt(idStr);
-    if (id === null || !db.data.users[id] || !msg) { await ctx.reply('❌ صيغة غير صحيحة.'); return true; }
-    try {
-      await ctx.api.sendMessage(id, '✉️ <b>رسالة من المطور:</b>\n\n' + esc(msg), { parse_mode: 'HTML' });
-      await ctx.reply('✅ تم الإرسال.');
-    } catch (e) {
-      await ctx.reply('❌ فشل الإرسال: ' + esc(e.message));
-    }
-    return true;
-  }
-  if (state === 'uwipe') {
-    db.clearState('await_' + ctx.from.id);
-    db.save();
-    const id = firstInt(text);
-    if (id === null || !db.data.users[id]) { await ctx.reply('❌ المستخدم غير موجود.'); return true; }
-    db.data.users[id].history = {};
-    db.save();
-    await ctx.reply('🧹 تم مسح ذاكرة المستخدم.');
-    return true;
-  }
-  return false;
-}
-
-// ---------- الإذاعة ----------
-async function doBroadcast(ctx, message) {
-  const ids = db.getAllUserIds();
-  const statusMsg = await ctx.reply('📣 <b>جاري الإذاعة إلى ' + ids.length + ' مستخدم …</b>');
-  let ok = 0, fail = 0;
-  for (const id of ids) {
-    try {
-      await ctx.api.copyMessage(Number(id), ctx.chat.id, message.message_id);
-      ok++;
-    } catch (e) {
-      fail++;
-    }
-    // تجنب قيود معدل تليجرام
-    await new Promise(function (r) { setTimeout(r, 60); });
-  }
-  db.bumpStat('broadcasts');
-  db.save();
-  await ctx.api.editMessageText(ctx.chat.id, statusMsg.message_id, '📣 <b>تقرير الإذاعة:</b>\n\n✅ وصلت إلى: <b>' + ok + '</b>\n❌ فشل الإرسال: <b>' + fail + '</b>', { parse_mode: 'HTML' });
-}
-
-// ---------- استقبال مستندات المطور (استعادة النسخة) ----------
-bot.on('message:document', async (ctx) => {
-  const state = db.getState('await_' + ctx.from.id);
-  if (state === 'restore' && isDev(ctx)) {
-    try {
-      const doc = ctx.message.document;
-      if (!doc.file_name || !doc.file_name.endsWith('.json')) {
-        await ctx.reply('❌ يجب إرسال ملف JSON.');
+  const adminAction = getAdminAction(ctx.from.id);
+  if (adminAction && isDeveloper(ctx.from.id)) {
+    if (adminAction.type === 'add-channel') {
+      const channel = text.replace(/\s+/g, '').trim();
+      if (!/^@[A-Za-z0-9_]{4,}|^-100\d{5,}$/.test(channel)) {
+        await ctx.reply('المعرف غير صالح. أرسل معرفاً مثل @mychannel أو رقماً يبدأ بـ -100.');
         return;
       }
-      const file = await ctx.api.getFile(doc.file_id);
-      const res = await fetch('https://api.telegram.org/file/bot' + config.botToken + '/' + file.file_path);
-      const jsonText = await res.text();
-      await db.importAll(jsonText);
-      db.clearState('await_' + ctx.from.id);
-      db.save();
-      await ctx.reply('✅ تمت استعادة النسخة الاحتياطية بنجاح.');
-    } catch (e) {
-      await ctx.reply('❌ فشل الاستعادة: ' + esc(e.message));
+      db.addChannel(channel);
+      db.clearState(adminActionKey(ctx.from.id));
+      await db.save();
+      await ctx.reply('✅ تمت إضافة ' + channel + ' إلى الاشتراك الإجباري. فعّل الزر من لوحة القنوات إذا لم يكن مفعلاً.');
+      return;
+    }
+
+    if (adminAction.type === 'broadcast') {
+      db.clearState(adminActionKey(ctx.from.id));
+      await db.save();
+      const progress = await ctx.reply('📣⏳ جارٍ إرسال الرسالة إلى المستخدمين…');
+      const ids = db.getAllUserIds();
+      let success = 0;
+      let failed = 0;
+      for (const id of ids) {
+        try {
+          await ctx.api.sendMessage(Number(id), text);
+          success += 1;
+        } catch (error) {
+          failed += 1;
+          db.logError('broadcast', 'user ' + id + ': ' + (error && error.message ? error.message : String(error)));
+        }
+        await new Promise((resolve) => setTimeout(resolve, 45));
+      }
+      db.bumpStat('broadcasts');
+      await db.save();
+      await ctx.api.deleteMessage(ctx.chat.id, progress.message_id).catch(() => {});
+      await ctx.reply('✅ انتهت الإذاعة.\nنجح الإرسال: ' + success + '\nفشل الإرسال: ' + failed + '\nالإجمالي: ' + ids.length);
+      return;
+    }
+  }
+
+  const active = getActive(ctx.from.id);
+
+  if (active.category === 'decorate' && active.step !== 'prompt') {
+    await showDecorationMenu(ctx);
+    return;
+  }
+  if (!(await consumeDailyUsage(ctx))) return;
+
+
+  if (active.category === 'decorate') {
+    const progress = await ctx.reply('🪄⏳ أجهز المحتوى…');
+    try {
+      const result = await ai.chat([{ role: 'system', content: buildDecorationPrompt(active.section, text) }], 'decorate', { maxTokens: 1200, temperature: 0.95 });
+      await ctx.api.deleteMessage(ctx.chat.id, progress.message_id).catch(() => {});
+      const clean = String(result.content || '').replace(/^```(?:text|markdown)?\s*/i, '').replace(/\s*```$/i, '').trim();
+      for (const part of splitTelegramText(clean)) await ctx.reply(part);
+      db.bumpStat('ai');
+      await db.save();
+    } catch (error) {
+      await ctx.api.deleteMessage(ctx.chat.id, progress.message_id).catch(() => {});
+      await ctx.reply(error && error.message ? error.message : 'تعذر توليد المحتوى حالياً. حاول مرة أخرى.');
     }
     return;
   }
-  await ctx.reply('📄 تم استلام ملف. حالياً أدعم استقبال ملفات JSON للاستعادة من المطور فقط.');
-});
 
-// ---------- معالج الأخطاء العام ----------
-bot.catch(function (err) {
-  console.error('[bot error]', err.error ? err.error.message : err.message);
+
+  if (active.category === 'phrases') {
+    const progress = await ctx.reply('🪶⏳ أبحث عن عبارة جديدة غير مكررة…');
+    try {
+      const result = await generateUniquePhrase(ai, db, ctx.from.id, text);
+      db.bumpStat('phrases');
+      await db.save();
+      await ctx.api.deleteMessage(ctx.chat.id, progress.message_id).catch(() => {});
+      await ctx.reply(result.original);
+    } catch (error) {
+      await ctx.api.deleteMessage(ctx.chat.id, progress.message_id).catch(() => {});
+      await ctx.reply(error && error.message ? error.message : 'تعذر توليد عبارة جديدة حالياً.');
+    }
+    return;
+  }
+
+  const category = CATEGORIES[active.category] || CATEGORIES.general;
+  const prompt = buildCategoryPrompt(category.id, active.language, text);
+  await db.save();
+  const progress = await ctx.reply('⏳ أجهّز إجابتك…');
   try {
-    db.logError('bot', err.error ? err.error.message : err.message);
-    db.save();
-  } catch (e) { /* تجاهل */ }
+    await ctx.api.sendChatAction(ctx.chat.id, 'typing').catch(() => {});
+    const result = await ai.chatWithMemory(ctx.from.id, category.mode, prompt);
+    db.bumpStat('ai');
+    await db.save();
+    await ctx.api.deleteMessage(ctx.chat.id, progress.message_id).catch(() => {});
+    const parts = splitTelegramText(result.content);
+    for (let index = 0; index < parts.length; index++) {
+      await ctx.reply(parts[index]);
+      if (index < parts.length - 1) await new Promise((resolve) => setTimeout(resolve, 1050));
+    }
+  } catch (error) {
+    db.logError('text-chat', error && error.message ? error.message : String(error));
+    await db.save();
+    await ctx.api.deleteMessage(ctx.chat.id, progress.message_id).catch(() => {});
+    await ctx.reply('تعذر إعداد الرد حالياً. تحقق من إعداد مفتاح مزود الذكاء الاصطناعي واتصال الخادم، ثم أعد المحاولة.\n\nالتفاصيل: ' + (error && error.message ? error.message : 'خطأ غير معروف'));
+  }
 });
 
-// ---------- التشغيل ----------
+bot.on('message', async (ctx) => {
+  if (!ctx.from) return;
+  db.touchUser(ctx.from);
+  await db.save();
+  await ctx.reply('أرسل نصاً لزخرفته أو اطلب عبارة منوعة أو اطرح سؤالاً. استخدم /menu لعرض الأقسام.');
+});
+
+bot.catch(async (error) => {
+  const message = error && error.error && error.error.message ? error.error.message : error.message;
+  console.error('[bot error]', message);
+  try {
+    db.logError('bot', message || 'خطأ غير معروف');
+    await db.save();
+  } catch (_) {}
+});
+
 async function main() {
   if (!config.botToken) {
-    console.error('❌ يجب ضبط BOT_TOKEN في متغيرات البيئة. مثال: BOT_TOKEN=123:abc npm start');
+    console.error('يجب ضبط BOT_TOKEN في متغيرات البيئة قبل تشغيل البوت.');
     process.exit(1);
   }
   if (config.providers.length === 0) {
-    console.error('⚠️ تحذير: لم يتم ضبط AI_API_KEY — ميزات الذكاء الاصطناعي لن تعمل حتى ضبط المفتاح.');
+    console.warn('تنبيه: لا يوجد مفتاح لمحادثات النص؛ يمكنك إضافة GEMINI_API_KEY أو AI_API_KEY.');
   }
-  // استعادة النص الافتراضي إن لم يوجد
-  if (!db.data.settings.startText) db.data.settings.startText = DEFAULT_START_TEXT;
-  await db.save();
-  console.log('✅ ' + config.appName + ' يعمل الآن …');
-  console.log('   عدد الأدوات: ' + TOOLS.length + ' | المطورون: ' + config.devIds.join(', '));
+  await bot.api.setMyCommands([
+    { command: 'start', description: 'بدء الاستخدام واختيار قسم' },
+    { command: 'menu', description: 'عرض أقسام المساعد' },
+    { command: 'admin', description: 'لوحة المطور' },
+    { command: 'phrases', description: 'توليد عبارات قصيرة مزخرفة' },
+    { command: 'decorate', description: 'زخرفة نص بأي لغة' },
+    { command: 'help', description: 'طريقة الاستخدام' },
+    { command: 'clear', description: 'مسح ذاكرة المحادثة الحالية' },
+    { command: 'cancel', description: 'إلغاء اختيار القسم' }
+  ]).catch((error) => console.warn('تعذر تحديث قائمة أوامر Telegram:', error.message));
+  console.log('✅ بوت Telegram يعمل.');
   await bot.start();
 }
 
-main().catch(function (e) {
-  console.error('❌ فشل تشغيل البوت:', e);
+main().catch((error) => {
+  console.error('فشل تشغيل البوت:', error);
   process.exit(1);
 });

@@ -1,59 +1,32 @@
-// سكربت تحقق نهائي شامل
-import { readFileSync, readdirSync, statSync } from 'fs';
-import { join } from 'path';
-import { TOOLS } from './menus.js';
-import { CODE_LANGUAGES, CODE_TASKS } from './code.js';
-import { STYLE_PRESETS, SIZE_PRESETS, EDIT_PRESETS } from './images.js';
+import assert from 'node:assert/strict';
+import { CATEGORIES, LANGUAGES, TOOLS, categoryKeyboard, languageKeyboard } from './menus.js';
+import { splitTelegramText } from './text.js';
+import { DECORATION_LANGUAGES, DECORATION_PAGE_SIZE, decorationLanguageKeyboard, decorateText, decorationOptionsKeyboard, DECORATION_SECTIONS, decorationSectionsKeyboard, buildDecorationPrompt } from './text-decoration.js';
 
-function walk(dir) {
-  let out = [];
-  for (const f of readdirSync(dir)) {
-    const p = join(dir, f);
-    if (statSync(p).isDirectory()) { if (f !== 'node_modules') out = out.concat(walk(p)); }
-    else out.push(p);
-  }
-  return out;
+assert.equal(CATEGORIES.design, undefined);
+assert.equal(CATEGORIES.localdesign, undefined);
+assert.ok(CATEGORIES.decorate && CATEGORIES.phrases);
+assert.equal(DECORATION_SECTIONS.length, 10);
+assert.equal(decorationSectionsKeyboard().inline_keyboard.flat().filter((b) => b.callback_data.startsWith('decsec:')).length, 10);
+for (const [id] of DECORATION_SECTIONS) assert.match(buildDecorationPrompt(id, 'حب'), /أخرج النتيجة النهائية فقط/);
+
+assert.equal(TOOLS.length, Object.keys(CATEGORIES).length);
+assert.ok(categoryKeyboard().inline_keyboard.flat().some((b) => b.callback_data === 'cat:phrases'));
+assert.ok(!categoryKeyboard().inline_keyboard.flat().some((b) => /design|image/i.test(b.callback_data)));
+assert.ok(LANGUAGES.length >= 15 && languageKeyboard().inline_keyboard.length > 0);
+assert.ok(DECORATION_LANGUAGES.length >= 60);
+assert.equal(decorationOptionsKeyboard().inline_keyboard.flat().filter((b) => b.callback_data.startsWith('decorpick:')).length, 30);
+for (const sample of ['النجاح', 'Hello', 'مرحبا 123']) {
+  const variants = decorateText(sample, 'ar');
+  assert.equal(variants.length, 30);
+  assert.equal(new Set(variants.map((v) => v.value)).size, 30);
+  assert.ok(variants.every((v) => v.value !== sample));
 }
-
-let failed = false;
-function assert(cond, msg) {
-  if (cond) { console.log('✅ ' + msg); }
-  else { console.error('❌ ' + msg); failed = true; }
-}
-
-assert(TOOLS.length > 100, 'عدد أزرار المستخدم (الأدوات) = ' + TOOLS.length + ' > 100');
-assert(CODE_LANGUAGES.length >= 20, 'عدد لغات الأكواد = ' + CODE_LANGUAGES.length);
-assert(CODE_TASKS.length === 8, 'عدد مهام الأكواد = ' + CODE_TASKS.length);
-assert(Object.keys(STYLE_PRESETS).length >= 9, 'عدد الأنماط الفنية = ' + Object.keys(STYLE_PRESETS).length);
-assert(Object.keys(SIZE_PRESETS).length === 4, 'عدد الأبعاد = ' + Object.keys(SIZE_PRESETS).length);
-assert(EDIT_PRESETS.length >= 10, 'عدد عمليات التعديل الجاهزة = ' + EDIT_PRESETS.length);
-
-const adminButtons = 8 + 30 + (TOOLS.length * 3) + 6;
-assert(adminButtons > 300, 'أزرار لوحة المطور (تقديري) = ' + adminButtons + ' > 100');
-
-// فحص اختصار نقاط الحذف داخل النصوص فقط (عامل الانتشار ...x صيغة لغة سليمة وليس اختصاراً)
-const files = walk('.').filter((f) => f.endsWith('.js') || f.endsWith('.json'));
-let found = 0;
-for (const f of files) {
-  const lines = readFileSync(f, 'utf8').split('\n');
-  lines.forEach(function (line, i) {
-    if (/(['"\u0600-\u06FF`])[^'"\u0600-\u06FF`]*\.\.\.[^'"\u0600-\u06FF`]*['"\u0600-\u06FF`]/.test(line) && !line.includes('...options') && !line.includes('...styleRows') && !line.includes('...editRows') && !line.includes('...taskRows') && !line.includes('...navRows') && !line.includes('...this.getHistoryArgs')) {
-      // تحقق أدق: اختصار داخل سلسلة نصية فقط
-      const strings = line.match(/'[^']*'|"[^"]*"/g) || [];
-      for (const s of strings) {
-        if (s.includes('...')) {
-          console.error('❌ اختصار (...) في سلسلة نصية: ' + f + ':' + (i + 1));
-          found++;
-        }
-      }
-    }
-    if (/\/\/\s*\.\.\./.test(line) || /\/\*\s*\.\.\./.test(line)) {
-      console.error('❌ تعليق اختصار: ' + f + ':' + (i + 1));
-      found++;
-    }
-  });
-}
-assert(found === 0, 'لا يوجد أي اختصار نقاط حذف في ' + files.length + ' ملف');
-
-if (failed) process.exit(1);
-console.log('🎉 جميع فحوصات التحقق نجحت');
+const shown = [];
+for (let page = 0; page < Math.ceil(DECORATION_LANGUAGES.length / DECORATION_PAGE_SIZE); page += 1) shown.push(...decorationLanguageKeyboard(page).inline_keyboard.flat().filter((b) => b.callback_data.startsWith('declang:')));
+assert.equal(shown.length, DECORATION_LANGUAGES.length);
+const long = 'إجابة طويلة 😀\n'.repeat(1000);
+assert.equal(splitTelegramText(long, 3900).join(''), long);
+console.log('✅ الأقسام خالية من تصميم الصور وتحتوي على العبارات المنوعة');
+console.log('✅ 30 نمط زخرفة حرفية تعمل مع نصوص متعددة');
+console.log('✅ جميع فحوصات المشروع نجحت');

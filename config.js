@@ -4,7 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 // تحميل ملف .env يدوياً (إن وجد) دون الحاجة لحزمة خارجية
-// يدعم لوحات الاستضافة مثل KataBump/Pterodactyl حيث يوضع ملف .env بجانب ملف index.js
+// يدعم لوحات الاستضافة مثل KataBump/Pterodactyl حيث يوضع ملف .env بجانب مجلد src
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const envPath = path.join(__dirname, '.env');
 try {
@@ -34,18 +34,18 @@ function envList(name, fallback) {
   return raw.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
 }
 
-// المفتاح الافتراضي (Groq) — يُستبدل تلقائياً بـ GROQ_API_KEY أو AI_API_KEY عند ضبطهما
-const DEFAULT_KEY = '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';
-
-// تنظيف المفتاح من أي محارف غير ASCII (يمنع خطأ ByteString في ترويسة Authorization)
-function cleanKey(k) {
-  const clean = String(k).replace(/[^\x20-\x7E]/g, '').trim();
-  if (clean !== k) console.warn('⚠️ تم تنظيف مفتاح API من محارف غير لاتينية (كان سيسبب خطأ ByteString)');
-  return clean;
-}
-
 // بناء قائمة مزودي الذكاء الاصطناعي (سلسلة بدائل عند الفشل)
 function buildProviders() {
+  const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (geminiKey) {
+    return [{
+      name: 'Google Gemini',
+      type: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: geminiKey,
+      model: process.env.GEMINI_TEXT_MODEL || 'gemini-2.5-flash'
+    }];
+  }
   const jsonRaw = process.env.AI_PROVIDERS;
   if (jsonRaw && jsonRaw.trim().startsWith('[')) {
     try {
@@ -55,19 +55,16 @@ function buildProviders() {
       console.error('[config] AI_PROVIDERS ليس JSON صالحاً:', e.message);
     }
   }
-  const rawKeys = envList('AI_API_KEYS', envList('AI_API_KEY', envList('GROQ_API_KEY', [DEFAULT_KEY])));
-  const keys = rawKeys.map(cleanKey).filter(function (k) { return k.length > 0; });
-  const baseUrl = (process.env.AI_BASE_URL || 'https://api.groq.com/openai/v1').trim();
-  const model = (process.env.AI_MODEL || 'openai/gpt-oss-120b').trim();
-  const imageModel = (process.env.AI_IMAGE_MODEL || 'gpt-image-1').trim();
+  const keys = envList('AI_API_KEYS', process.env.AI_API_KEY ? [process.env.AI_API_KEY] : []);
+  const baseUrl = process.env.AI_BASE_URL || 'https://api.openai.com/v1';
+  const model = process.env.AI_MODEL || 'gpt-4o-mini';
   const providers = [];
   for (let i = 0; i < keys.length; i++) {
     providers.push({
-      name: 'groq-' + (i + 1),
+      name: 'provider-' + (i + 1),
       baseUrl: baseUrl,
       apiKey: keys[i],
-      model: model,
-      imageModel: imageModel
+      model: model
     });
   }
   return providers;
@@ -79,9 +76,11 @@ const config = {
   dbFile: process.env.DB_FILE || './db.json',
   // مهلة الطلب الواحد بالمللي ثانية
   requestTimeout: Number(process.env.AI_TIMEOUT || 120) * 1000,
+  // حجم الرد النصي الافتراضي لتمكين الإجابات والبرامج الطويلة
+  maxTokens: Math.max(256, Math.min(32768, Number(process.env.AI_MAX_TOKENS || 8192))),
   // عدد محاولات إعادة المحاولة لكل مزود قبل الانتقال للتالي
   maxRetries: Number(process.env.AI_RETRIES || 2),
-  // سلسلة مزودات الذكاء الاصطناعي
+  // عدد مزودات النسخ الاحتياطي في سلسلة الفشل
   providers: buildProviders(),
   memory: {
     defaultLimit: Number(process.env.MEMORY_LIMIT || 20)
@@ -89,7 +88,7 @@ const config = {
   limits: {
     defaultDaily: Number(process.env.DAILY_LIMIT || 50)
   },
-  appName: 'بوت الذكاء الاصطناعي الشامل'
+  appName: 'مساعد Telegram للمحادثة وزخرفة النصوص والعبارات'
 };
 
 export default config;

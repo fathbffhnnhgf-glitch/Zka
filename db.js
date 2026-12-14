@@ -31,7 +31,7 @@ export class JsonDB {
     }
     // ضمان وجود البنية الأساسية
     if (!this.data.users) this.data.users = {};
-    if (!this.data.stats) this.data.stats = { ai: 0, images: 0, edits: 0, codes: 0, broadcasts: 0 };
+    if (!this.data.stats) this.data.stats = { ai: 0 };
     if (!this.data.settings) this.data.settings = {};
     if (!this.data.channels) this.data.channels = [];
     if (!this.data.state) this.data.state = {};
@@ -63,7 +63,7 @@ export class JsonDB {
         banned: false,
         dailyLimit: null, // null = استخدام الحد الافتراضي
         dailyUsage: {},
-        stats: { ai: 0, images: 0, edits: 0, codes: 0 },
+        stats: { ai: 0 },
         lastSeen: null
       };
     }
@@ -121,7 +121,7 @@ export class JsonDB {
     this.data.logs = [];
   }
 
-  // حالة مؤقتة محفوظة في قاعدة البيانات (إذاعة، تعديل نص /start، تعديل صورة، انتظار نص)
+  // حالة بسيطة دائمة للمستخدم، مثل القسم النصّي المختار
   setState(key, value) {
     this.data.state[key] = value;
   }
